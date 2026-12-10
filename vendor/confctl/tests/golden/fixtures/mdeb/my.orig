@@ -1,0 +1,9 @@
+# The MariaDB configuration file
+[client-server]
+# Port or socket location where to connect
+# port = 3306
+socket = /run/mysqld/mysqld.sock
+
+# Import all .cnf files from configuration directory
+!includedir @FIXTURES@/mdeb/conf.d/
+!includedir @FIXTURES@/mdeb/mariadb.conf.d/

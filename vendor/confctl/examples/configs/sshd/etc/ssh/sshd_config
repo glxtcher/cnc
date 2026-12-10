@@ -1,0 +1,19 @@
+# See sshd_config(5)
+Include /etc/ssh/sshd_config.d/*.conf
+
+Port 22
+Protocol 2
+PermitRootLogin yes
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+X11Forwarding yes
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-cbc
+AllowUsers alice bob deploy
+Subsystem sftp /usr/lib/openssh/sftp-server
+
+Match User deploy
+    ForceCommand /usr/local/bin/deploy-shell
+    AllowTcpForwarding no
+
+Match Address 10.0.0.0/8
+    PasswordAuthentication yes

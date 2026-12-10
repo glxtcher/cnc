@@ -1,0 +1,4 @@
+[mysqld]
+port = 1
+[mysqld]
+port = 2

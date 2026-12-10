@@ -1,0 +1,6 @@
+[user]
+	name = Ada
+[include]
+	path = work.inc
+[core]
+	editor = vim

@@ -1,0 +1,16 @@
+http {
+    server {
+        listen      127.0.0.1 443;
+        server_name two.example.com www.two.example.in;
+    }
+
+    server {
+        listen      127.0.0.1 443;
+        server_name three.example.com www.three.example.in;
+    }
+
+    server {
+        listen      one.example.com 443;
+        server_name one.example.com www.one.example.com;
+    }
+}

@@ -1,0 +1,5 @@
+cluster.name: search
+node.name: os-01
+network.host: 127.0.0.1
+plugins.security.disabled: true
+cluster.initial_master_nodes: ["os-01"]

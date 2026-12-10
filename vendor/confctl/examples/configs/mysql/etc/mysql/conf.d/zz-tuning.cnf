@@ -1,0 +1,3 @@
+# Local tuning: loaded last, so these values win.
+[mysqld]
+max_connections = 300

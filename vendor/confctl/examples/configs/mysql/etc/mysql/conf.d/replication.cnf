@@ -1,0 +1,5 @@
+[mysqld]
+server_id        = 1
+log_bin          = mysql-bin
+binlog_do_db     = shop
+binlog_do_db     = blog

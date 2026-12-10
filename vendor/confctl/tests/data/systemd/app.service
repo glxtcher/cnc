@@ -1,0 +1,6 @@
+[Unit]
+Description=Demo app
+
+[Service]
+ExecStart=/usr/bin/app
+Restart=no

@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""confctl launcher: runs from a checkout, also through a symlink
+(ln -s /opt/confctl/bin/confctl /usr/local/bin/confctl)."""
+import os
+import signal
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+from confctl.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    if hasattr(signal, "SIGPIPE"):          # `confctl list | head`: exit quietly
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    sys.exit(main())

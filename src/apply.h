@@ -1,0 +1,43 @@
+/* apply.h - bring nodes to their desired state
+ *
+ * Until the agent exists, a node is simulated by a directory that stands
+ * for its root: $CNC_HOME/<cluster>/sim/<group>.<index>/etc/... (no brackets:
+ * confctl globs its default paths). The
+ * controller keeps what it last applied to each node in
+ * $CNC_HOME/<cluster>/nodes/<group>.<index>.applied, so a plan is the
+ * difference between that and what the node should have now.
+ */
+#ifndef CNC_APPLY_H
+#define CNC_APPLY_H
+
+#include "resolve.h"
+#include "journal.h"
+
+typedef struct {
+    const char *store_dir; /* $CNC_HOME/<cluster> */
+    int write;             /* -i */
+    int verbose;
+    int record;            /* the journal record the desired state comes from */
+} apply_opts_t;
+
+typedef struct {
+    int nodes_changed;
+    int nodes_failed;
+    op_t *res; /* one "res" op per node that changed or failed: node, ok|failed|partial, detail */
+    int nres;
+} apply_result_t;
+
+/* plans (and with o->write, applies) the given nodes; prints the plan */
+int apply_nodes(cluster_t *c, const int *idx, int n, const apply_opts_t *o, apply_result_t *r);
+void apply_result_free(apply_result_t *r);
+
+/* number of settings that differ between applied and desired, -1 on error */
+int node_pending(cluster_t *c, const node_t *nd, const char *store_dir, int *applied_record);
+
+/* {{ EXPR }} with + - * / over quantities and the node's own values */
+int eval_calc(const kvlist_t *state, const char *expr, char **out, char **err);
+
+/* the confctl to run: $CNC_CONFCTL, the vendored copy, or confctl in PATH */
+const char *confctl_path(void);
+
+#endif

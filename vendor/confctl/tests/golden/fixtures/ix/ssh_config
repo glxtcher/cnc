@@ -1,0 +1,5 @@
+Host gh
+    Ciphers aes128-ctr,aes256-ctr,chacha20
+    LocalForward 8081 localhost:80
+Match User a,b Address 10.0.0.1
+    X11Forwarding no

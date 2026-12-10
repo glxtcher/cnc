@@ -20,16 +20,44 @@ cnc log app[master].net
 Changes are a dry run until you add `-i`. The plan lists every node whose
 values change, including nodes that only reference the changed value.
 
+`set -i` changes the desired state. `apply` brings the nodes to it:
+
+```sh
+cnc status              # per node: last applied record, settings still to apply
+cnc plan                # what apply would change, per node and layer
+cnc apply -i            # do it; the result per node goes into the log
+```
+
+Until the agent exists, nodes are simulated: each is a directory that stands
+for its root, `$CNC_HOME/<cluster>/sim/<group>.<index>/`. Layers with a module
+today:
+
+| Layer | Written as |
+| --- | --- |
+| applications (`nginx`, `varnish`, `haproxy`, `redis`, `mysql`, `opensearch`, `elasticsearch`, `php`, `sshd`, `docker`, `gitlab`) | confctl batch on the app's own file, so comments and hand edits stay |
+| `hostname` | `/etc/hostname` |
+| `net.<purpose>` (`ipv4`, `ipv6`, `gw`, `dns`, bound by `mac` or `dev`) | systemd-networkd, `/etc/systemd/network/10-cnc-<purpose>.network` |
+| `sysctl` | `/etc/sysctl.d/90-cnc.conf` |
+
+Other layers (`pkg`, `svc`, `fw`, ...) are listed in the plan as having no
+module yet and stay pending. `hw.*` are facts: the agent will report them; on
+simulated nodes you set them yourself (`cnc set cache[0].hw.ram 16G -i`).
+Calculations such as `{{ hw.ram / 4 }}` are worked out per node at apply time.
+
 ## Build and test
 
-One Makefile, a C11 compiler and nothing else:
+One Makefile, a C11 compiler, and python3 for confctl:
 
 ```sh
 make            # bin/cnc
-make test       # unit tests and end-to-end tests
-make check      # the tests under AddressSanitizer and UndefinedBehaviorSanitizer
-make install    # to /usr/local, or PREFIX=...
+make test       # unit tests, end-to-end tests, then confctl's own tests
+make check      # the C tests under AddressSanitizer and UndefinedBehaviorSanitizer
+make install    # to /usr/local, or PREFIX=...; confctl goes to PREFIX/lib/cnc/confctl
 ```
+
+confctl is vendored in `vendor/confctl`; `vendor/confctl/COMMIT` names the
+confctl commit it was taken from. cnc runs `$CNC_CONFCTL` if set, else the
+installed or vendored copy, else `confctl` from PATH.
 
 Bash completion knows the live tree (groups, roles, hosts, setting paths):
 
@@ -65,6 +93,8 @@ cluster. `{{ rm }}` as a value removes an inherited setting on that level.
 value; over several nodes it is a list joined by `, `. References are worked
 out when the change is planned, and a cycle is refused. Other `{{ }}`
 expressions (`{{ hw.ram / 2 }}`) are kept for the node to work out.
+`net.<purpose>.addr` is `net.<purpose>.ipv4` without its prefix, for configs
+that want a plain host (`{{ @app[*].net.vpc.addr }}`).
 
 ## The store
 
@@ -76,9 +106,9 @@ records the old and the new value, which is what `cnc undo` uses.
 ## Status
 
 Done: addresses, groups, roles and nodes, inheritance, references, the plan
-per node, the journal, `log`, `show`, `undo`, `fsck`, `batch`, shell completion.
+per node, the journal, `log`, `show`, `undo`, `fsck`, `batch`, shell
+completion, `plan` / `apply` / `status` on simulated nodes.
 
-Next: application files through confctl and apply to simulated nodes; then
-the agent (`cncd`, on libtp) and its Noise protocol, which also carries
+Next: the agent (`cncd`, on libtp) and its Noise protocol, which also carries
 completion from any node; then maintenance (drain,
 rolling restarts, node replacement).

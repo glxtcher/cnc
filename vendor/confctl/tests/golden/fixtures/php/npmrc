@@ -1,0 +1,2 @@
+registry = https://r.example/
+//registry.npmjs.org/:_authToken = abc

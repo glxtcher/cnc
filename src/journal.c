@@ -397,6 +397,8 @@ int op_apply(cluster_t *c, const op_t *o, char **err)
         addr_free(&a);
         return 0;
     }
+    if (!strcmp(o->verb, "res"))
+        return 0; /* the result of an apply on a node: history, not state */
     *err = xasprintf("unknown journal verb '%s'", o->verb);
     return -1;
 }

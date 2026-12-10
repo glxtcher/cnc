@@ -1,4 +1,5 @@
 /* main.c - the cnc command line (controller side) */
+#include "apply.h"
 #include "journal.h"
 #include "resolve.h"
 
@@ -27,6 +28,9 @@ static const char *usage_text =
     "  batch FILE                         several 'set ADDR VALUE' / 'rm ADDR' lines as one change\n"
     "  get ADDR [--origin]                the value; one line per node when several match\n"
     "  list [ADDR] [--origin] [--paths]   stored settings; with a node selector, what nodes end up with\n"
+    "  plan [NODES]                       what apply would change on each node\n"
+    "  apply [NODES] [-v]                 bring nodes to the desired state (simulated nodes for now)\n"
+    "  status [NODES]                     per node: last applied record, settings still to apply\n"
     "  log [ADDR]                         the change log, newest first\n"
     "  show ID                            one record as stored\n"
     "  undo ID [ADDR]                     a new change that takes back record ID (or part of it)\n"
@@ -44,6 +48,7 @@ typedef struct {
     int origin;     /* --origin */
     int paths;      /* --paths */
     int force;      /* --force */
+    int verbose;    /* -v */
     const char *msg;
     const char *domain;
     const char *roles;
@@ -66,6 +71,8 @@ static void parse_opts(int argc, char **argv, opts_t *o)
             o->paths = 1;
         else if (!strcmp(a, "--force"))
             o->force = 1;
+        else if (!strcmp(a, "-v") || !strcmp(a, "--verbose"))
+            o->verbose = 1;
         else if ((!strcmp(a, "-m") || !strcmp(a, "--message")) && i + 1 < argc)
             o->msg = argv[++i];
         else if (!strcmp(a, "--domain") && i + 1 < argc)
@@ -222,6 +229,8 @@ static void print_op(const op_t *o)
         printf("add node %s[%s] %s%s%s\n", o->f[0], o->f[1], o->f[2], *o->f[3] ? ", roles " : "", o->f[3]);
     else if (!strcmp(o->verb, "init"))
         printf("create cluster %s\n", o->f[0]);
+    else if (!strcmp(o->verb, "res"))
+        printf("%s %s: %s\n", o->f[0], o->f[1], o->f[2] ? o->f[2] : "");
 }
 
 /* prints the plan, checks it, and writes it with -i; returns an exit code */
@@ -878,6 +887,12 @@ static int op_matches(cluster_t *c, const op_t *op, const char *filter)
 {
     if (!filter)
         return 1;
+    if (!strcmp(op->verb, "res")) {
+        const char *f = !strncmp(filter, c->name, strlen(c->name)) && filter[strlen(c->name)] == '.'
+                            ? filter + strlen(c->name) + 1 : filter;
+        size_t n = strlen(f);
+        return !strncmp(op->f[0], f, n) && (op->f[0][n] == 0 || op->f[0][n] == '[' || op->f[0][n] == '.');
+    }
     if (strcmp(op->verb, "set") && strcmp(op->verb, "rm"))
         return 0;
     {
@@ -955,6 +970,8 @@ static int cmd_undo(const opts_t *o, const char *cluster)
         op_t *op = &r->ops[k];
         char *now;
         const char *was_after;
+        if (!strcmp(op->verb, "res"))
+            continue;
         if (!strcmp(op->verb, "group") || !strcmp(op->verb, "node") || !strcmp(op->verb, "init")) {
             if (!filter)
                 die("#%d adds a group or node; undo of those is not supported yet", id);
@@ -1015,6 +1032,101 @@ static int cmd_fsck(const opts_t *o, const char *cluster)
     journal_free(&j);
     free(path);
     return rc;
+}
+
+/* nodes an optional ADDR picks: all nodes without one */
+static int pick_nodes(store_t *s, const opts_t *o, int **idx)
+{
+    char *err = NULL;
+    addr_t a;
+    int n;
+    if (o->args.n < 2) {
+        *idx = xcalloc((size_t)(s->c.nnodes + 1), sizeof(int));
+        for (int i = 0; i < s->c.nnodes; i++)
+            (*idx)[i] = i;
+        return s->c.nnodes;
+    }
+    if (addr_parse(&s->c, o->args.v[1], &a, &err) < 0)
+        die("%s", err);
+    if (*a.path)
+        die("%s: give a group or nodes, without a setting path", o->args.v[1]);
+    n = addr_nodes(&s->c, &a, idx, &err);
+    if (n < 0)
+        die("%s", err);
+    addr_free(&a);
+    return n;
+}
+
+static int cmd_apply(const opts_t *o, const char *cluster, int plan_only)
+{
+    store_t s;
+    int *idx = NULL, n, rc = 0;
+    apply_opts_t ao;
+    apply_result_t r;
+    opts_t o2 = *o;
+
+    if (plan_only)
+        o2.write = 0;
+    store_open(&s, cluster, o2.write);
+    n = pick_nodes(&s, o, &idx);
+    memset(&ao, 0, sizeof ao);
+    ao.store_dir = s.dir;
+    ao.write = o2.write;
+    ao.verbose = o->verbose;
+    ao.record = s.j.n;
+    printf("%s nodes to record #%d%s\n", o2.write ? "applying" : "plan: bring", s.j.n,
+           o2.write ? "" : " (dry run)");
+    apply_nodes(&s.c, idx, n, &ao, &r);
+    if (!r.nres) {
+        printf("every node is up to date\n");
+    } else if (o2.write) {
+        char *err = NULL;
+        char *msg = o->msg ? xstrdup(o->msg) : xasprintf("apply #%d", s.j.n);
+        int id = journal_append(s.journal_path, &s.j, author(), "apply", msg, r.res, r.nres, &err);
+        if (id < 0)
+            die("%s", err);
+        printf("\nwrote #%d: %d node%s changed, %d failed\n", id, r.nodes_changed,
+               r.nodes_changed == 1 ? "" : "s", r.nodes_failed);
+        free(msg);
+    } else {
+        printf("\ndry run: cnc apply -i applies it\n");
+    }
+    if (r.nodes_failed)
+        rc = 1;
+    apply_result_free(&r);
+    free(idx);
+    store_close(&s);
+    return rc;
+}
+
+static int cmd_status(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    int *idx = NULL, n;
+
+    store_open(&s, cluster, 0);
+    n = pick_nodes(&s, o, &idx);
+    printf("%-24s %-14s %-10s %s\n", "NODE", "HOST", "APPLIED", "PENDING");
+    for (int i = 0; i < n; i++) {
+        node_t *nd = &s.c.nodes[idx[i]];
+        int rec = 0, p = node_pending(&s.c, nd, s.dir, &rec);
+        char *name = xasprintf("%s.%s[%d]", s.c.name, nd->group, nd->index);
+        char applied[32];
+        if (rec)
+            snprintf(applied, sizeof applied, "#%d", rec);
+        else
+            snprintf(applied, sizeof applied, "never");
+        if (p < 0)
+            printf("%-24s %-14s %-10s cannot plan (cnc plan %s)\n", name, nd->host, applied, name);
+        else if (p == 0)
+            printf("%-24s %-14s %-10s up to date\n", name, nd->host, applied);
+        else
+            printf("%-24s %-14s %-10s %d setting%s\n", name, nd->host, applied, p, p == 1 ? "" : "s");
+        free(name);
+    }
+    free(idx);
+    store_close(&s);
+    return 0;
 }
 
 /* ---- shell completion ---- */
@@ -1152,14 +1264,14 @@ static const char *bash_completion =
     "            -*) ;; *) cmd=${COMP_WORDS[i]}; break ;; esac\n"
     "    done\n"
     "    if [[ -z $cmd ]]; then\n"
-    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list log show undo fsck complete' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status log show undo fsck complete' -- \"$cur\"))\n"
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
-    "        COMPREPLY=($(compgen -W '-i -m -c --all --origin --paths --force --role --roles --domain' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain' -- \"$cur\"))\n"
     "        return ;; esac\n"
     "    case $cmd in\n"
-    "        set|rm|get|list|log)\n"
+    "        set|rm|get|list|log|plan|apply|status)\n"
     "            local IFS=$'\\n'\n"
     "            COMPREPLY=($(timeout 0.2 cnc complete \"$cur\" 2>/dev/null))\n"
     "            [[ ${#COMPREPLY[@]} -eq 1 && ${COMPREPLY[0]} == *[.[] ]] && compopt -o nospace ;;\n"
@@ -1223,6 +1335,12 @@ int main(int argc, char **argv)
             rc = cmd_fsck(&o, cluster);
         else if (!strcmp(cmd, "complete"))
             rc = cmd_complete(&o, cluster);
+        else if (!strcmp(cmd, "plan"))
+            rc = cmd_apply(&o, cluster, 1);
+        else if (!strcmp(cmd, "apply"))
+            rc = cmd_apply(&o, cluster, 0);
+        else if (!strcmp(cmd, "status"))
+            rc = cmd_status(&o, cluster);
         else
             die("unknown command '%s' (see cnc --help)", cmd);
     }

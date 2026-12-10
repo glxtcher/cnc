@@ -1,8 +1,8 @@
 # cnc - one Makefile builds and tests everything
 #
 #   make            build bin/cnc
-#   make test       unit tests, then end-to-end tests
-#   make check      make test with AddressSanitizer and UndefinedBehaviorSanitizer
+#   make test       unit tests, end-to-end tests, then confctl's own tests
+#   make check      the unit and end-to-end tests with AddressSanitizer and UBSan
 #   make install    install to $(PREFIX) (default /usr/local)
 #   make clean      remove build output
 
@@ -14,11 +14,11 @@ LDFLAGS ?=
 CNC_CFLAGS := -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Wshadow -Wno-unused-parameter
 
 BUILD   := build
-SRC     := src/util.c src/sha256.c src/model.c src/resolve.c src/journal.c
+SRC     := src/util.c src/sha256.c src/model.c src/resolve.c src/journal.c src/apply.c
 OBJ     := $(SRC:src/%.c=$(BUILD)/%.o)
 TESTS   := tests/unit.c
 
-.PHONY: all test unit e2e check install clean
+.PHONY: all test unit e2e confctl-test check install clean
 
 all: bin/cnc
 
@@ -30,12 +30,12 @@ $(BUILD):
 
 bin/cnc: $(OBJ) $(BUILD)/main.o
 	@mkdir -p bin
-	$(CC) $(CNC_CFLAGS) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+	$(CC) $(CNC_CFLAGS) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lm
 
 $(BUILD)/unit: $(TESTS) $(OBJ) src/*.h
-	$(CC) $(CNC_CFLAGS) $(CFLAGS) -Isrc -o $@ $(TESTS) $(OBJ) $(LDFLAGS)
+	$(CC) $(CNC_CFLAGS) $(CFLAGS) -Isrc -o $@ $(TESTS) $(OBJ) $(LDFLAGS) -lm
 
-test: unit e2e
+test: unit e2e confctl-test
 
 unit: $(BUILD)/unit
 	./$(BUILD)/unit
@@ -43,14 +43,21 @@ unit: $(BUILD)/unit
 e2e: bin/cnc
 	sh tests/e2e.sh ./bin/cnc
 
+# confctl is vendored in vendor/confctl (see vendor/confctl/COMMIT) and needs python3
+confctl-test:
+	cd vendor/confctl && python3 -m unittest discover -s tests -q
+
 check:
 	$(MAKE) clean
-	$(MAKE) test CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-format-truncation" \
+	$(MAKE) unit e2e CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-format-truncation" \
 	             LDFLAGS="-fsanitize=address,undefined"
 
 install: bin/cnc
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 755 bin/cnc $(DESTDIR)$(PREFIX)/bin/cnc
+	install -d $(DESTDIR)$(PREFIX)/lib/cnc
+	rm -rf $(DESTDIR)$(PREFIX)/lib/cnc/confctl
+	cp -R vendor/confctl $(DESTDIR)$(PREFIX)/lib/cnc/confctl
 
 clean:
 	rm -rf $(BUILD) bin

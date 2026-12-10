@@ -1,0 +1,8 @@
+[user]
+    name        = Ada
+    email       = a@x
+    ;signingkey = ABC
+
+# editor settings
+[core]
+    editor = vim

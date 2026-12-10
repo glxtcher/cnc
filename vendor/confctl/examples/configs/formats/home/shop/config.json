@@ -1,0 +1,14 @@
+{
+  "server": {
+    "port": 8080,
+    "hosts": ["app1.example.com", "app2.example.com"],
+    "tls": { "enabled": false }
+  },
+  "cache": {
+    "ttl": 300,
+    "size": "256M"
+  },
+  "features": {
+    "beta": true
+  }
+}

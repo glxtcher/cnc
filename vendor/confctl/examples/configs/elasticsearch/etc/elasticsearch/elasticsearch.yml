@@ -1,0 +1,23 @@
+# ---------------------------------- Cluster -----------------------------------
+cluster.name: logs-prod
+node.name: es-01
+node.roles: [ master, data ]
+
+# ----------------------------------- Paths ------------------------------------
+path:
+  data: /var/lib/elasticsearch
+  logs: /var/log/elasticsearch
+
+# ---------------------------------- Network -----------------------------------
+network.host: 0.0.0.0
+http.port: 9200
+
+# --------------------------------- Discovery ----------------------------------
+discovery.seed_hosts:
+  - es-01.example.com
+  - es-02.example.com
+cluster.initial_master_nodes: ["es-01", "es-02"]
+
+# ---------------------------------- Security ----------------------------------
+xpack.security.enabled: false
+node.master: true

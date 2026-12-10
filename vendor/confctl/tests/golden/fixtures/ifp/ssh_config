@@ -1,0 +1,8 @@
+Host gh
+    HostName github.com
+    User git
+Host lab
+    HostName gitlab.com
+    User git
+Host box
+    HostName 10.0.0.1
