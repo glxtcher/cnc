@@ -31,6 +31,12 @@ make check      # the tests under AddressSanitizer and UndefinedBehaviorSanitize
 make install    # to /usr/local, or PREFIX=...
 ```
 
+Bash completion knows the live tree (groups, roles, hosts, setting paths):
+
+```sh
+source <(cnc --bash-completion)
+```
+
 ## Addresses
 
 ```
@@ -70,8 +76,9 @@ records the old and the new value, which is what `cnc undo` uses.
 ## Status
 
 Done: addresses, groups, roles and nodes, inheritance, references, the plan
-per node, the journal, `log`, `show`, `undo`, `fsck`, `batch`.
+per node, the journal, `log`, `show`, `undo`, `fsck`, `batch`, shell completion.
 
 Next: application files through confctl and apply to simulated nodes; then
-the agent (`cncd`, on libtp) and its Noise protocol; then maintenance (drain,
+the agent (`cncd`, on libtp) and its Noise protocol, which also carries
+completion from any node; then maintenance (drain,
 rolling restarts, node replacement).

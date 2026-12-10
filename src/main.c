@@ -1,0 +1,1232 @@
+/* main.c - the cnc command line (controller side) */
+#include "journal.h"
+#include "resolve.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CNC_VERSION "0.1.0"
+
+static const char *usage_text =
+    "usage: cnc [-c CLUSTER] COMMAND [ARGS]\n"
+    "\n"
+    "Changes are a dry run until you add -i. Add -m MSG to describe a change.\n"
+    "\n"
+    "  init NAME [--domain DOMAIN]        create a cluster store\n"
+    "  use NAME                           set the default cluster\n"
+    "  group add NAME [--roles A,B]       add a group (NAME may nest: lb.web)\n"
+    "  node add GROUP HOST [--role A,B]   add a node; it gets the next free index\n"
+    "  set ADDR VALUE [--all]             set a value at the group, role or node ADDR names\n"
+    "  rm ADDR [--all]                    remove a value, so the inherited one counts again\n"
+    "  batch FILE                         several 'set ADDR VALUE' / 'rm ADDR' lines as one change\n"
+    "  get ADDR [--origin]                the value; one line per node when several match\n"
+    "  list [ADDR] [--origin] [--paths]   stored settings; with a node selector, what nodes end up with\n"
+    "  log [ADDR]                         the change log, newest first\n"
+    "  show ID                            one record as stored\n"
+    "  undo ID [ADDR]                     a new change that takes back record ID (or part of it)\n"
+    "  fsck                               check the journal's hash chain\n"
+    "  complete WORD                      completion candidates for an address\n"
+    "  --bash-completion                  print the bash completion script\n"
+    "\n"
+    "Environment: CNC_HOME (default /var/lib/cnc), CNC_CLUSTER, CNC_USER.\n";
+
+/* ---- options ---- */
+
+typedef struct {
+    int write;      /* -i */
+    int all;        /* --all */
+    int origin;     /* --origin */
+    int paths;      /* --paths */
+    int force;      /* --force */
+    const char *msg;
+    const char *domain;
+    const char *roles;
+    const char *cluster;
+    strv_t args;    /* positional arguments, not owned */
+} opts_t;
+
+static void parse_opts(int argc, char **argv, opts_t *o)
+{
+    memset(o, 0, sizeof *o);
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-i"))
+            o->write = 1;
+        else if (!strcmp(a, "--all"))
+            o->all = 1;
+        else if (!strcmp(a, "--origin"))
+            o->origin = 1;
+        else if (!strcmp(a, "--paths"))
+            o->paths = 1;
+        else if (!strcmp(a, "--force"))
+            o->force = 1;
+        else if ((!strcmp(a, "-m") || !strcmp(a, "--message")) && i + 1 < argc)
+            o->msg = argv[++i];
+        else if (!strcmp(a, "--domain") && i + 1 < argc)
+            o->domain = argv[++i];
+        else if ((!strcmp(a, "--roles") || !strcmp(a, "--role")) && i + 1 < argc)
+            o->roles = argv[++i];
+        else if ((!strcmp(a, "-c") || !strcmp(a, "--cluster")) && i + 1 < argc)
+            o->cluster = argv[++i];
+        else if (!strcmp(a, "--"))
+            for (i++; i < argc; i++)
+                strv_push(&o->args, argv[i]);
+        else if (a[0] == '-' && a[1] && !(a[1] >= '0' && a[1] <= '9'))
+            die("unknown option %s (see cnc --help)", a);
+        else
+            strv_push(&o->args, argv[i]);
+    }
+}
+
+/* ---- the store ---- */
+
+static const char *home(void)
+{
+    const char *h = getenv("CNC_HOME");
+    return h && *h ? h : "/var/lib/cnc";
+}
+
+static char *current_cluster(const opts_t *o)
+{
+    const char *e;
+    char *path, buf[256];
+    FILE *f;
+
+    if (o->cluster)
+        return xstrdup(o->cluster);
+    e = getenv("CNC_CLUSTER");
+    if (e && *e)
+        return xstrdup(e);
+    path = xasprintf("%s/current", home());
+    f = fopen(path, "r");
+    free(path);
+    if (f && fgets(buf, sizeof buf, f)) {
+        fclose(f);
+        return xstrdup(trim(buf));
+    }
+    if (f)
+        fclose(f);
+    die("no cluster chosen: run 'cnc use NAME' or pass -c NAME");
+}
+
+static const char *author(void)
+{
+    const char *a = getenv("CNC_USER");
+    if (!a || !*a)
+        a = getenv("USER");
+    return a && *a ? a : "unknown";
+}
+
+typedef struct {
+    char *dir, *journal_path;
+    journal_t j;
+    cluster_t c;
+    int lockfd;
+} store_t;
+
+static void store_open(store_t *s, const char *name, int lock)
+{
+    char *err = NULL;
+    struct stat st;
+
+    memset(s, 0, sizeof *s);
+    s->lockfd = -1;
+    s->dir = xasprintf("%s/%s", home(), name);
+    s->journal_path = xasprintf("%s/journal", s->dir);
+    if (stat(s->dir, &st) < 0)
+        die("no cluster '%s' in %s (cnc init %s)", name, home(), name);
+    if (lock) {
+        char *lp = xasprintf("%s/lock", s->dir);
+        s->lockfd = open(lp, O_RDWR | O_CREAT, 0640);
+        if (s->lockfd < 0 || flock(s->lockfd, LOCK_EX | LOCK_NB) < 0)
+            die("%s is locked by another cnc", lp);
+        free(lp);
+    }
+    if (journal_load(s->journal_path, &s->j, &err) < 0)
+        die("%s", err);
+    if (s->j.torn)
+        fprintf(stderr, "cnc: warning: %s ends in an incomplete record; it is ignored (cnc fsck)\n",
+                s->journal_path);
+    if (s->j.bad)
+        die("journal is damaged: %s (cnc fsck)", s->j.bad_why);
+    cluster_init(&s->c, name);
+    if (journal_replay(&s->j, &s->c, &err) < 0)
+        die("%s", err);
+}
+
+static void store_close(store_t *s)
+{
+    if (s->lockfd >= 0)
+        close(s->lockfd);
+    journal_free(&s->j);
+    cluster_free(&s->c);
+    free(s->dir);
+    free(s->journal_path);
+}
+
+/* ---- planning a change: settings that change, and what each node ends up with ---- */
+
+typedef struct {
+    kvlist_t *st; /* one per node */
+    int n;
+} states_t;
+
+static int all_states(cluster_t *c, states_t *out, char **err)
+{
+    out->n = c->nnodes;
+    out->st = xcalloc((size_t)(c->nnodes ? c->nnodes : 1), sizeof(kvlist_t));
+    for (int i = 0; i < c->nnodes; i++)
+        if (node_state(c, &c->nodes[i], &out->st[i], err) < 0)
+            return -1;
+    return 0;
+}
+
+static void states_free(states_t *s)
+{
+    for (int i = 0; i < s->n; i++)
+        kvlist_free(&s->st[i]);
+    free(s->st);
+}
+
+static const kv_t *kv_find(const kvlist_t *l, const char *path)
+{
+    for (int i = 0; i < l->n; i++)
+        if (!strcmp(l->v[i].path, path))
+            return &l->v[i];
+    return NULL;
+}
+
+static const kvlist_t *state_of(cluster_t *c, const states_t *s, const node_t *n)
+{
+    for (int i = 0; i < c->nnodes && i < s->n; i++)
+        if (c->nodes[i].index == n->index && !strcmp(c->nodes[i].group, n->group))
+            return &s->st[i];
+    return NULL;
+}
+
+static void print_op(const op_t *o)
+{
+    if (!strcmp(o->verb, "set"))
+        printf("set %s: %s -> %s\n", o->f[0], o->f[1] ? o->f[1] : "(none)", o->f[2]);
+    else if (!strcmp(o->verb, "rm"))
+        printf("rm  %s (was %s)\n", o->f[0], o->f[1] ? o->f[1] : "(none)");
+    else if (!strcmp(o->verb, "group"))
+        printf("add group %s%s%s\n", o->f[0], *o->f[1] ? ", roles " : "", o->f[1]);
+    else if (!strcmp(o->verb, "node"))
+        printf("add node %s[%s] %s%s%s\n", o->f[0], o->f[1], o->f[2], *o->f[3] ? ", roles " : "", o->f[3]);
+    else if (!strcmp(o->verb, "init"))
+        printf("create cluster %s\n", o->f[0]);
+}
+
+/* prints the plan, checks it, and writes it with -i; returns an exit code */
+static int commit(store_t *s, const opts_t *o, const char *kind, op_t *ops, int nops)
+{
+    cluster_t after;
+    states_t before = {0}, aft = {0};
+    char *err = NULL;
+    int changed_nodes = 0, rc = 0;
+
+    if (!nops) {
+        printf("nothing to change\n");
+        return 0;
+    }
+    if (all_states(&s->c, &before, &err) < 0)
+        die("%s", err);
+
+    cluster_init(&after, s->c.name);
+    if (journal_replay(&s->j, &after, &err) < 0)
+        die("%s", err);
+    for (int i = 0; i < nops; i++)
+        if (op_apply(&after, &ops[i], &err) < 0)
+            die("%s", err);
+    if (all_states(&after, &aft, &err) < 0)
+        die("%s", err);
+    /* values on groups and the cluster must resolve too, even with no nodes yet */
+    for (int i = 0; i < nops; i++) {
+        addr_t a;
+        char *e2 = NULL, *v = NULL, *orig = NULL;
+        if (strcmp(ops[i].verb, "set") || addr_parse(&after, ops[i].f[0], &a, &e2) < 0) {
+            free(e2);
+            continue;
+        }
+        if (a.sel == SEL_NONE && level_value(&after, a.group, a.path, &v, &orig, &err) < 0)
+            die("%s", err);
+        free(v);
+        free(orig);
+        addr_free(&a);
+    }
+
+    for (int i = 0; i < nops; i++)
+        print_op(&ops[i]);
+
+    for (int i = 0; i < after.nnodes; i++) {
+        node_t *n = &after.nodes[i];
+        const kvlist_t *b = state_of(&s->c, &before, n);
+        const kvlist_t *a = &aft.st[i];
+        kvlist_t empty = {0};
+        sb_t lines = {0};
+        if (!b)
+            b = &empty;
+        for (int k = 0; k < a->n; k++) {
+            const kv_t *old = kv_find(b, a->v[k].path);
+            if (!old)
+                sb_addf(&lines, "    %s: (none) -> %s\n", a->v[k].path, a->v[k].value);
+            else if (strcmp(old->value, a->v[k].value))
+                sb_addf(&lines, "    %s: %s -> %s\n", a->v[k].path, old->value, a->v[k].value);
+        }
+        for (int k = 0; k < b->n; k++)
+            if (!kv_find(a, b->v[k].path))
+                sb_addf(&lines, "    %s: %s -> (none)\n", b->v[k].path, b->v[k].value);
+        if (lines.len) {
+            if (!changed_nodes)
+                printf("\nnodes that change:\n");
+            printf("  %s.%s[%d] %s\n%s", after.name, n->group, n->index, n->host, lines.s);
+            changed_nodes++;
+        }
+        sb_free(&lines);
+    }
+
+    if (o->write) {
+        int id = journal_append(s->journal_path, &s->j, author(), kind, o->msg, ops, nops, &err);
+        if (id < 0)
+            die("%s", err);
+        printf("\nwrote #%d (%d node%s change)\n", id, changed_nodes, changed_nodes == 1 ? "" : "s");
+    } else {
+        printf("\ndry run: add -i to write this as #%d\n", s->j.n + 1);
+    }
+    states_free(&before);
+    states_free(&aft);
+    cluster_free(&after);
+    return rc;
+}
+
+/* ---- commands ---- */
+
+static int cmd_init(const opts_t *o)
+{
+    const char *name;
+    char *dir, *jp, *cur, *err = NULL;
+    journal_t j;
+    op_t ops[2];
+    int nops = 0;
+    FILE *f;
+
+    if (o->args.n < 2)
+        die("usage: cnc init NAME [--domain DOMAIN]");
+    name = o->args.v[1];
+    if (strpbrk(name, ".[]:@/ \t") || !*name)
+        die("a cluster name is a plain word, without . [ ] : @ / or blanks: %s", name);
+    mkdir(home(), 0750);
+    dir = xasprintf("%s/%s", home(), name);
+    if (mkdir(dir, 0750) < 0) {
+        if (errno == EEXIST)
+            die("cluster '%s' exists in %s", name, home());
+        die("cannot create %s: %s", dir, strerror(errno));
+    }
+    jp = xasprintf("%s/journal", dir);
+    memset(&j, 0, sizeof j);
+    ops[nops++] = op_make("init", 1, name);
+    if (o->domain) {
+        char *key = xasprintf("%s.domain", name);
+        ops[nops++] = op_make("set", 3, key, NULL, o->domain);
+        free(key);
+    }
+    if (journal_append(jp, &j, author(), "init", o->msg, ops, nops, &err) < 0)
+        die("%s", err);
+    cur = xasprintf("%s/current", home());
+    f = fopen(cur, "w");
+    if (f) {
+        fprintf(f, "%s\n", name);
+        fclose(f);
+    }
+    printf("created cluster %s in %s; it is now the default\n", name, dir);
+    for (int i = 0; i < nops; i++)
+        op_free(&ops[i]);
+    journal_free(&j);
+    free(cur);
+    free(jp);
+    free(dir);
+    return 0;
+}
+
+static int cmd_use(const opts_t *o)
+{
+    char *dir, *cur;
+    struct stat st;
+    FILE *f;
+
+    if (o->args.n < 2)
+        die("usage: cnc use NAME");
+    dir = xasprintf("%s/%s", home(), o->args.v[1]);
+    if (stat(dir, &st) < 0)
+        die("no cluster '%s' in %s", o->args.v[1], home());
+    cur = xasprintf("%s/current", home());
+    f = fopen(cur, "w");
+    if (!f)
+        die("cannot write %s: %s", cur, strerror(errno));
+    fprintf(f, "%s\n", o->args.v[1]);
+    fclose(f);
+    free(cur);
+    free(dir);
+    return 0;
+}
+
+static int cmd_group(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    op_t op;
+    int rc;
+    const char *name;
+
+    if (o->args.n < 3 || strcmp(o->args.v[1], "add"))
+        die("usage: cnc group add NAME [--roles A,B]");
+    name = o->args.v[2];
+    if (strpbrk(name, "[]:@/ \t") || name[0] == '.' || name[strlen(name) - 1] == '.' || strstr(name, ".."))
+        die("a group name is words joined by dots: %s", name);
+    store_open(&s, cluster, o->write);
+    {
+        char *dot = strrchr(name, '.');
+        if (dot) {
+            char *parent = xstrndup(name, (size_t)(dot - name));
+            if (!find_group(&s.c, parent))
+                die("add group %s first", parent);
+            free(parent);
+        }
+    }
+    if (find_group(&s.c, name))
+        die("group %s exists", name);
+    op = op_make("group", 2, name, o->roles ? o->roles : "");
+    rc = commit(&s, o, "changeset", &op, 1);
+    op_free(&op);
+    store_close(&s);
+    return rc;
+}
+
+static int cmd_node(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    op_t op;
+    int rc;
+    char idx[16];
+    group_t *g;
+
+    if (o->args.n < 4 || strcmp(o->args.v[1], "add"))
+        die("usage: cnc node add GROUP HOST [--role A,B]");
+    store_open(&s, cluster, o->write);
+    g = find_group(&s.c, o->args.v[2]);
+    if (!g)
+        die("no group %s", o->args.v[2]);
+    for (int i = 0; i < s.c.nnodes; i++)
+        if (!strcmp(s.c.nodes[i].host, o->args.v[3]))
+            die("host %s is already %s[%d]", o->args.v[3], s.c.nodes[i].group, s.c.nodes[i].index);
+    if (o->roles) {
+        strv_t r = strv_split(o->roles, ',');
+        for (int i = 0; i < r.n; i++)
+            if (strv_find(&g->roles, r.v[i]) < 0)
+                die("group %s has no role %s (roles: %s)", g->name, r.v[i],
+                    g->roles.n ? strv_join(&g->roles, ", ") : "none");
+        strv_free(&r);
+    }
+    if (is_int(o->args.v[3]) || strv_find(&g->roles, o->args.v[3]) >= 0)
+        die("host name %s would read as an index or a role", o->args.v[3]);
+    snprintf(idx, sizeof idx, "%d", next_index(&s.c, g->name));
+    op = op_make("node", 4, g->name, idx, o->args.v[3], o->roles ? o->roles : "");
+    rc = commit(&s, o, "changeset", &op, 1);
+    op_free(&op);
+    store_close(&s);
+    return rc;
+}
+
+/* the keys a set/rm writes to: one, or one per node with --all */
+static void target_keys(store_t *s, const char *addrs, int all, strv_t *keys)
+{
+    addr_t a;
+    char *err = NULL;
+    level_t lv;
+    char *role;
+    int index;
+
+    if (addr_parse(&s->c, addrs, &a, &err) < 0)
+        die("%s", err);
+    if (!*a.path)
+        die("%s names no setting", addrs);
+    if (a.lv == LV_CLUSTER) {
+        /* a typo in a group name must not become a cluster-wide setting */
+        size_t n = strlen(s->c.name);
+        if (!(!strncmp(addrs, s->c.name, n) && addrs[n] == '.') && addrs[0] != '[' && !strchr(addrs, ':')) {
+            char *first = xstrdup(addrs);
+            first[strcspn(first, ".[")] = 0;
+            die("no group '%s'; a cluster-wide setting starts with the cluster: %s.%s", first, s->c.name, addrs);
+        }
+    }
+    if (addr_level(&s->c, &a, &lv, &role, &index, &err) == 0) {
+        strv_push(keys, setting_key(&s->c, lv, a.group, role, index, a.path));
+    } else if (all && a.sel != SEL_NONE) {
+        int *idx = NULL;
+        int n;
+        free(err);
+        err = NULL;
+        n = addr_nodes(&s->c, &a, &idx, &err);
+        if (n < 0)
+            die("%s", err);
+        if (!n)
+            die("%s matches no node", addrs);
+        for (int i = 0; i < n; i++) {
+            node_t *nd = &s->c.nodes[idx[i]];
+            strv_push(keys, setting_key(&s->c, LV_NODE, nd->group, NULL, nd->index, a.path));
+        }
+        free(idx);
+    } else {
+        die("%s", err);
+    }
+    addr_free(&a);
+}
+
+static void stored_value(store_t *s, const char *key, char **out)
+{
+    addr_t a;
+    char *err = NULL, *role;
+    level_t lv;
+    int index;
+    setting_t *st;
+
+    *out = NULL;
+    if (addr_parse(&s->c, key, &a, &err) < 0 || addr_level(&s->c, &a, &lv, &role, &index, &err) < 0)
+        die("%s", err);
+    st = find_setting(&s->c, lv, a.group, role, index, a.path);
+    if (st)
+        *out = xstrdup(st->value);
+    addr_free(&a);
+}
+
+static void add_set(store_t *s, const char *addr, const char *value, int all, op_t **ops, int *nops)
+{
+    strv_t keys = {0};
+    target_keys(s, addr, all, &keys);
+    for (int i = 0; i < keys.n; i++) {
+        char *old;
+        stored_value(s, keys.v[i], &old);
+        if (old && !strcmp(old, value)) {
+            free(old);
+            continue;
+        }
+        *ops = xrealloc(*ops, sizeof(op_t) * (size_t)(*nops + 1));
+        (*ops)[(*nops)++] = op_make("set", 3, keys.v[i], old, value);
+        free(old);
+    }
+    strv_free(&keys);
+}
+
+static void add_rm(store_t *s, const char *addr, int all, op_t **ops, int *nops)
+{
+    strv_t keys = {0};
+    target_keys(s, addr, all, &keys);
+    for (int i = 0; i < keys.n; i++) {
+        char *old;
+        stored_value(s, keys.v[i], &old);
+        if (!old) {
+            fprintf(stderr, "cnc: %s is not set there; nothing to remove\n", keys.v[i]);
+            continue;
+        }
+        *ops = xrealloc(*ops, sizeof(op_t) * (size_t)(*nops + 1));
+        (*ops)[(*nops)++] = op_make("rm", 2, keys.v[i], old);
+        free(old);
+    }
+    strv_free(&keys);
+}
+
+static int cmd_set_rm(const opts_t *o, const char *cluster, int is_set)
+{
+    store_t s;
+    op_t *ops = NULL;
+    int nops = 0, rc;
+
+    if (o->args.n < (is_set ? 3 : 2))
+        die(is_set ? "usage: cnc set ADDR VALUE [-i]" : "usage: cnc rm ADDR [-i]");
+    store_open(&s, cluster, o->write);
+    if (is_set) {
+        /* several words after ADDR are one value, as in confctl */
+        strv_t words = {0};
+        char *value;
+        for (int i = 2; i < o->args.n; i++)
+            strv_push(&words, o->args.v[i]);
+        value = strv_join(&words, " ");
+        free(words.v);
+        add_set(&s, o->args.v[1], value, o->all, &ops, &nops);
+        free(value);
+    } else {
+        add_rm(&s, o->args.v[1], o->all, &ops, &nops);
+    }
+    rc = commit(&s, o, "changeset", ops, nops);
+    for (int i = 0; i < nops; i++)
+        op_free(&ops[i]);
+    free(ops);
+    store_close(&s);
+    return rc;
+}
+
+static int cmd_batch(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    op_t *ops = NULL;
+    int nops = 0, rc, lineno = 0;
+    FILE *f;
+    char line[8192];
+
+    if (o->args.n < 2)
+        die("usage: cnc batch FILE [-i]");
+    f = strcmp(o->args.v[1], "-") ? fopen(o->args.v[1], "r") : stdin;
+    if (!f)
+        die("cannot read %s: %s", o->args.v[1], strerror(errno));
+    store_open(&s, cluster, o->write);
+    while (fgets(line, sizeof line, f)) {
+        char *l = trim(line), *addr, *val;
+        lineno++;
+        if (!*l || *l == '#')
+            continue;
+        if (!strncmp(l, "set ", 4) || !strncmp(l, "rm ", 3)) {
+            int is_set = l[0] == 's';
+            char *rest = trim(l + (is_set ? 4 : 3));
+            /* the address ends at the first blank outside [..] */
+            int depth = 0;
+            char *p = rest;
+            for (; *p; p++) {
+                if (*p == '[')
+                    depth++;
+                else if (*p == ']')
+                    depth--;
+                else if ((*p == ' ' || *p == '\t') && depth == 0)
+                    break;
+            }
+            addr = xstrndup(rest, (size_t)(p - rest));
+            val = trim(p);
+            /* the batch is planned as a whole: later lines see earlier ones */
+            if (is_set) {
+                if (!*val)
+                    die("%s:%d: set needs a value", o->args.v[1], lineno);
+                add_set(&s, addr, val, o->all, &ops, &nops);
+                {
+                    char *e = NULL;
+                    if (op_apply(&s.c, &ops[nops - 1], &e) < 0)
+                        die("%s:%d: %s", o->args.v[1], lineno, e);
+                }
+            } else {
+                int before = nops;
+                add_rm(&s, addr, o->all, &ops, &nops);
+                for (int k = before; k < nops; k++) {
+                    char *e = NULL;
+                    if (op_apply(&s.c, &ops[k], &e) < 0)
+                        die("%s:%d: %s", o->args.v[1], lineno, e);
+                }
+            }
+            free(addr);
+        } else {
+            die("%s:%d: expected 'set ADDR VALUE' or 'rm ADDR'", o->args.v[1], lineno);
+        }
+    }
+    if (f != stdin)
+        fclose(f);
+    /* plan against the stored state, not the one the batch already changed */
+    cluster_free(&s.c);
+    cluster_init(&s.c, cluster);
+    {
+        char *e = NULL;
+        if (journal_replay(&s.j, &s.c, &e) < 0)
+            die("%s", e);
+    }
+    rc = commit(&s, o, "changeset", ops, nops);
+    for (int i = 0; i < nops; i++)
+        op_free(&ops[i]);
+    free(ops);
+    store_close(&s);
+    return rc;
+}
+
+static int path_under(const char *path, const char *prefix)
+{
+    size_t n = strlen(prefix);
+    if (!n)
+        return 1;
+    return !strncmp(path, prefix, n) && (path[n] == 0 || path[n] == '.' || path[n] == '[');
+}
+
+static int cmd_get(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    addr_t a;
+    char *err = NULL;
+    int rc = 0;
+
+    if (o->args.n < 2)
+        die("usage: cnc get ADDR");
+    store_open(&s, cluster, 0);
+    if (addr_parse(&s.c, o->args.v[1], &a, &err) < 0)
+        die("%s", err);
+    if (!*a.path)
+        die("%s names no setting", o->args.v[1]);
+    if (a.sel == SEL_NONE) {
+        char *v, *orig;
+        int r = level_value(&s.c, a.group, a.path, &v, &orig, &err);
+        if (r < 0)
+            die("%s", err);
+        if (r == 1) {
+            fprintf(stderr, "cnc: %s is not set\n", o->args.v[1]);
+            rc = 1;
+        } else {
+            printf("%s", v);
+            if (o->origin)
+                printf("  # %s", orig);
+            printf("\n");
+        }
+        free(v);
+        free(orig);
+    } else {
+        int *idx = NULL;
+        int n = addr_nodes(&s.c, &a, &idx, &err), found = 0;
+        if (n < 0)
+            die("%s", err);
+        if (!n) {
+            fprintf(stderr, "cnc: %s matches no node\n", o->args.v[1]);
+            rc = 1;
+        }
+        for (int i = 0; i < n; i++) {
+            node_t *nd = &s.c.nodes[idx[i]];
+            char *v, *orig;
+            int r = node_value(&s.c, nd, a.path, &v, &orig, &err);
+            if (r < 0)
+                die("%s", err);
+            if (r == 0) {
+                found++;
+                if (n > 1)
+                    printf("%s.%s[%d].%s = ", s.c.name, nd->group, nd->index, a.path);
+                printf("%s", v);
+                if (o->origin)
+                    printf("  # %s", orig);
+                printf("\n");
+            }
+            free(v);
+            free(orig);
+        }
+        if (n && !found) {
+            fprintf(stderr, "cnc: %s is not set\n", o->args.v[1]);
+            rc = 1;
+        }
+        free(idx);
+    }
+    addr_free(&a);
+    store_close(&s);
+    return rc;
+}
+
+static int group_rank(cluster_t *c, const char *g)
+{
+    for (int i = 0; i < c->ngroups; i++)
+        if (!strcmp(c->groups[i].name, g))
+            return i;
+    return c->ngroups;
+}
+
+static int role_rank(cluster_t *c, const char *g, const char *r)
+{
+    group_t *gr = find_group(c, g);
+    int k = gr ? strv_find(&gr->roles, r) : -1;
+    return k < 0 ? 999 : k;
+}
+
+static cluster_t *sort_ctx;
+
+static int setting_cmp(const void *pa, const void *pb)
+{
+    const setting_t *a = *(const setting_t *const *)pa, *b = *(const setting_t *const *)pb;
+    int ga = a->lv == LV_CLUSTER ? -1 : group_rank(sort_ctx, a->group);
+    int gb = b->lv == LV_CLUSTER ? -1 : group_rank(sort_ctx, b->group);
+    if (ga != gb)
+        return ga - gb;
+    if (a->lv != b->lv)
+        return (int)a->lv - (int)b->lv;
+    if (a->lv == LV_ROLE && strcmp(a->role, b->role))
+        return role_rank(sort_ctx, a->group, a->role) - role_rank(sort_ctx, b->group, b->role);
+    if (a->lv == LV_NODE && a->index != b->index)
+        return a->index - b->index;
+    return strcmp(a->path, b->path);
+}
+
+static void list_paths(cluster_t *c)
+{
+    printf("%s\n", c->name);
+    for (int i = 0; i < c->ngroups; i++) {
+        group_t *g = &c->groups[i];
+        char *roles = strv_join(&g->roles, ", ");
+        sb_t nodes = {0};
+        for (int k = 0; k < c->nnodes; k++) {
+            node_t *n = &c->nodes[k];
+            if (strcmp(n->group, g->name))
+                continue;
+            if (nodes.len)
+                sb_add(&nodes, ", ");
+            sb_addf(&nodes, "%s [%d]", n->host, n->index);
+            if (n->roles.n) {
+                char *r = strv_join(&n->roles, " ");
+                sb_addf(&nodes, " %s", r);
+                free(r);
+            }
+        }
+        printf("%s.%-16s roles: %-22s nodes: %s\n", c->name, g->name, *roles ? roles : "-",
+               nodes.len ? nodes.s : "-");
+        free(roles);
+        sb_free(&nodes);
+    }
+}
+
+static int cmd_list(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    addr_t a;
+    char *err = NULL;
+
+    store_open(&s, cluster, 0);
+    if (o->paths) {
+        list_paths(&s.c);
+        store_close(&s);
+        return 0;
+    }
+    if (o->args.n < 2) {
+        memset(&a, 0, sizeof a);
+        a.lv = LV_CLUSTER;
+        a.sel = SEL_NONE;
+        a.path = xstrdup("");
+    } else if (addr_parse(&s.c, o->args.v[1], &a, &err) < 0) {
+        die("%s", err);
+    }
+
+    if (a.sel == SEL_NONE) {
+        /* the stored settings, as they would be typed into set */
+        setting_t **v = xcalloc((size_t)(s.c.nsettings ? s.c.nsettings : 1), sizeof(setting_t *));
+        int n = 0;
+        size_t gl = a.group ? strlen(a.group) : 0;
+        const char *prev_group = "";
+        for (int i = 0; i < s.c.nsettings; i++) {
+            setting_t *st = &s.c.settings[i];
+            if (a.group) {
+                if (st->lv == LV_CLUSTER)
+                    continue;
+                if (strcmp(st->group, a.group) && !(!strncmp(st->group, a.group, gl) && st->group[gl] == '.'))
+                    continue;
+            }
+            if (!path_under(st->path, a.path))
+                continue;
+            v[n++] = st;
+        }
+        sort_ctx = &s.c;
+        qsort(v, (size_t)n, sizeof *v, setting_cmp);
+        for (int i = 0; i < n; i++) {
+            const char *g = v[i]->lv == LV_CLUSTER ? "" : v[i]->group;
+            char *key = setting_key(&s.c, v[i]->lv, v[i]->group, v[i]->role, v[i]->index, v[i]->path);
+            if (i && strcmp(g, prev_group))
+                printf("\n");
+            prev_group = g;
+            printf("%s = %s", key, v[i]->value);
+            if (o->origin) {
+                switch (v[i]->lv) {
+                case LV_CLUSTER: printf("  # cluster %s", s.c.name); break;
+                case LV_GROUP: printf("  # group %s", v[i]->group); break;
+                case LV_ROLE: printf("  # role %s[%s]", v[i]->group, v[i]->role); break;
+                case LV_NODE: printf("  # node %s[%d]", v[i]->group, v[i]->index); break;
+                }
+            }
+            printf("\n");
+            free(key);
+        }
+        free(v);
+    } else {
+        /* what the selected nodes end up with */
+        int *idx = NULL;
+        int n = addr_nodes(&s.c, &a, &idx, &err);
+        if (n < 0)
+            die("%s", err);
+        for (int i = 0; i < n; i++) {
+            node_t *nd = &s.c.nodes[idx[i]];
+            kvlist_t st;
+            if (node_state(&s.c, nd, &st, &err) < 0)
+                die("%s", err);
+            if (i)
+                printf("\n");
+            for (int k = 0; k < st.n; k++) {
+                if (!path_under(st.v[k].path, a.path))
+                    continue;
+                printf("%s.%s[%d].%s = %s", s.c.name, nd->group, nd->index, st.v[k].path, st.v[k].value);
+                if (o->origin)
+                    printf("  # %s", st.v[k].origin);
+                printf("\n");
+            }
+            kvlist_free(&st);
+        }
+        free(idx);
+    }
+    addr_free(&a);
+    store_close(&s);
+    return 0;
+}
+
+static int op_matches(cluster_t *c, const op_t *op, const char *filter)
+{
+    if (!filter)
+        return 1;
+    if (strcmp(op->verb, "set") && strcmp(op->verb, "rm"))
+        return 0;
+    {
+        /* textual: the filter with the cluster name in front, or as typed */
+        char *full = !strncmp(filter, c->name, strlen(c->name)) ? xstrdup(filter)
+                                                                 : xasprintf("%s.%s", c->name, filter);
+        size_t n = strlen(full);
+        const char *k = op->f[0];
+        int m = !strncmp(k, full, n) && (k[n] == 0 || k[n] == '.' || k[n] == '[');
+        free(full);
+        return m;
+    }
+}
+
+static int cmd_log(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    const char *filter = o->args.n >= 2 ? o->args.v[1] : NULL;
+
+    store_open(&s, cluster, 0);
+    for (int i = s.j.n - 1; i >= 0; i--) {
+        record_t *r = &s.j.r[i];
+        int any = !filter;
+        for (int k = 0; k < r->nops && !any; k++)
+            any = op_matches(&s.c, &r->ops[k], filter);
+        if (!any)
+            continue;
+        printf("#%d %s %s %s%s%s\n", r->id, r->time, r->author, r->kind, r->msg ? ": " : "", r->msg ? r->msg : "");
+        for (int k = 0; k < r->nops; k++) {
+            if (!op_matches(&s.c, &r->ops[k], filter))
+                continue;
+            printf("    ");
+            print_op(&r->ops[k]);
+        }
+    }
+    store_close(&s);
+    return 0;
+}
+
+static int cmd_show(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    int id;
+
+    if (o->args.n < 2)
+        die("usage: cnc show ID");
+    id = atoi(o->args.v[1][0] == '#' ? o->args.v[1] + 1 : o->args.v[1]);
+    store_open(&s, cluster, 0);
+    if (id < 1 || id > s.j.n)
+        die("no record #%d (there are %d)", id, s.j.n);
+    fputs(s.j.r[id - 1].text, stdout);
+    store_close(&s);
+    return 0;
+}
+
+static int cmd_undo(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    record_t *r;
+    op_t *ops = NULL;
+    int nops = 0, id, rc, conflicts = 0;
+    const char *filter;
+    opts_t o2;
+    char *msg;
+
+    if (o->args.n < 2)
+        die("usage: cnc undo ID [ADDR] [-i]");
+    id = atoi(o->args.v[1][0] == '#' ? o->args.v[1] + 1 : o->args.v[1]);
+    filter = o->args.n >= 3 ? o->args.v[2] : NULL;
+    store_open(&s, cluster, o->write);
+    if (id < 1 || id > s.j.n)
+        die("no record #%d (there are %d)", id, s.j.n);
+    r = &s.j.r[id - 1];
+    for (int k = r->nops - 1; k >= 0; k--) {
+        op_t *op = &r->ops[k];
+        char *now;
+        const char *was_after;
+        if (!strcmp(op->verb, "group") || !strcmp(op->verb, "node") || !strcmp(op->verb, "init")) {
+            if (!filter)
+                die("#%d adds a group or node; undo of those is not supported yet", id);
+            continue;
+        }
+        if (!op_matches(&s.c, op, filter))
+            continue;
+        was_after = !strcmp(op->verb, "set") ? op->f[2] : NULL;
+        stored_value(&s, op->f[0], &now);
+        if ((now == NULL) != (was_after == NULL) || (now && strcmp(now, was_after))) {
+            fprintf(stderr, "cnc: %s changed after #%d (now %s)\n", op->f[0], id, now ? now : "(none)");
+            conflicts++;
+            if (!o->force) {
+                free(now);
+                continue;
+            }
+        }
+        ops = xrealloc(ops, sizeof(op_t) * (size_t)(nops + 1));
+        if (op->f[1])
+            ops[nops++] = op_make("set", 3, op->f[0], now, op->f[1]);
+        else
+            ops[nops++] = op_make("rm", 2, op->f[0], now);
+        free(now);
+    }
+    if (conflicts && !o->force)
+        die("%d setting%s changed after #%d; --force undoes them anyway", conflicts, conflicts == 1 ? "" : "s", id);
+    o2 = *o;
+    msg = o->msg ? xstrdup(o->msg) : xasprintf("undo #%d", id);
+    o2.msg = msg;
+    rc = commit(&s, &o2, "changeset", ops, nops);
+    free(msg);
+    for (int i = 0; i < nops; i++)
+        op_free(&ops[i]);
+    free(ops);
+    store_close(&s);
+    return rc;
+}
+
+static int cmd_fsck(const opts_t *o, const char *cluster)
+{
+    char *path = xasprintf("%s/%s/journal", home(), cluster), *err = NULL;
+    journal_t j;
+    int rc = 0;
+
+    (void)o;
+    if (journal_load(path, &j, &err) < 0)
+        die("%s", err);
+    if (j.bad) {
+        printf("%s: damaged at #%d: %s\n", path, j.bad, j.bad_why);
+        rc = 1;
+    } else {
+        printf("%s: %d records, hash chain intact\n", path, j.n);
+    }
+    if (j.torn) {
+        printf("%s: ends in an incomplete record after #%d\n", path, j.n);
+        rc = 1;
+    }
+    journal_free(&j);
+    free(path);
+    return rc;
+}
+
+/* ---- shell completion ---- */
+
+static void cand_add(strv_t *out, const char *word, const char *full)
+{
+    size_t wl = strlen(word);
+    const char *p;
+    char *c;
+    int depth = 0;
+
+    if (strncmp(full, word, wl))
+        return;
+    /* offer up to and including the next separator after what was typed */
+    for (p = full + wl; *p; p++) {
+        if (*p == '[')
+            depth++;
+        else if (*p == ']' && depth)
+            depth--;
+        if (depth == 0 && (*p == '.' || (*p == '[' && p > full + wl)) )
+            break;
+    }
+    c = xstrndup(full, (size_t)(p - full) + (*p ? 1 : 0));
+    if (strv_find(out, c) < 0)
+        strv_push(out, c);
+    else
+        free(c);
+}
+
+static void cand_paths(strv_t *out, const char *word, const char *base, const kvlist_t *st)
+{
+    for (int k = 0; k < st->n; k++) {
+        char *f = xasprintf("%s.%s", base, st->v[k].path);
+        cand_add(out, word, f);
+        free(f);
+    }
+}
+
+static int cand_cmp(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* candidates for an address being typed; the agent sends the same question as COMPLETE */
+static int cmd_complete(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    strv_t out = {0};
+    const char *word = o->args.n >= 2 ? o->args.v[1] : "";
+    char *err = NULL;
+    const char *prefix = "";
+    size_t cl;
+
+    store_open(&s, cluster, 0);
+    cl = strlen(s.c.name);
+    if (!strncmp(word, s.c.name, cl) && word[cl] == '.')
+        prefix = s.c.name;
+    {
+        const char *w = *prefix ? word + cl + 1 : word;
+        sb_t full = {0};
+        for (int i = 0; i < s.c.ngroups; i++) {
+            group_t *g = &s.c.groups[i];
+            kvlist_t gst = {0};
+            cand_add(&out, w, g->name);
+            for (int r = 0; r < g->roles.n; r++) {
+                char *f = xasprintf("%s[%s]", g->name, g->roles.v[r]);
+                cand_add(&out, w, f);
+                free(f);
+            }
+            /* group-level paths */
+            for (int k = 0; k < s.c.nsettings; k++) {
+                setting_t *st = &s.c.settings[k];
+                if (st->lv == LV_GROUP && !strcmp(st->group, g->name)) {
+                    char *f = xasprintf("%s.%s", g->name, st->path);
+                    cand_add(&out, w, f);
+                    free(f);
+                } else if (st->lv == LV_ROLE && !strcmp(st->group, g->name)) {
+                    char *f = xasprintf("%s[%s].%s", g->name, st->role, st->path);
+                    cand_add(&out, w, f);
+                    free(f);
+                }
+            }
+            for (int n = 0; n < s.c.nnodes; n++) {
+                node_t *nd = &s.c.nodes[n];
+                char *bi, *bh;
+                if (strcmp(nd->group, g->name))
+                    continue;
+                bi = xasprintf("%s[%d]", g->name, nd->index);
+                bh = xasprintf("%s[%s]", g->name, nd->host);
+                cand_add(&out, w, bi);
+                cand_add(&out, w, bh);
+                if (!strncmp(w, bi, strlen(bi)) || !strncmp(w, bh, strlen(bh))) {
+                    if (node_state(&s.c, nd, &gst, &err) < 0)
+                        die("%s", err);
+                    cand_paths(&out, w, !strncmp(w, bi, strlen(bi)) ? bi : bh, &gst);
+                    kvlist_free(&gst);
+                }
+                free(bi);
+                free(bh);
+            }
+        }
+        /* cluster-wide settings are written with the cluster name in front */
+        for (int k = 0; k < s.c.nsettings; k++)
+            if (s.c.settings[k].lv == LV_CLUSTER) {
+                char *f = xasprintf("%s.%s", s.c.name, s.c.settings[k].path);
+                cand_add(&out, word, f);
+                free(f);
+            }
+        if (!*prefix) {
+            char *f = xasprintf("%s.", s.c.name);
+            cand_add(&out, word, f);
+            free(f);
+        }
+        sb_free(&full);
+    }
+    qsort(out.v, (size_t)out.n, sizeof(char *), cand_cmp);
+    for (int i = 0; i < out.n; i++) {
+        const char *c = out.v[i];
+        if (*prefix && strncmp(c, prefix, cl))
+            printf("%s.%s\n", prefix, c);
+        else
+            printf("%s\n", c);
+    }
+    strv_free(&out);
+    store_close(&s);
+    return 0;
+}
+
+static const char *bash_completion =
+    "# bash completion for cnc: source <(cnc --bash-completion)\n"
+    "_cnc() {\n"
+    "    local cur=${COMP_WORDS[COMP_CWORD]} cmd=\"\" i\n"
+    "    for ((i = 1; i < COMP_CWORD; i++)); do\n"
+    "        case ${COMP_WORDS[i]} in -c|-m|--cluster|--message|--domain|--role|--roles) ((i++)) ;;\n"
+    "            -*) ;; *) cmd=${COMP_WORDS[i]}; break ;; esac\n"
+    "    done\n"
+    "    if [[ -z $cmd ]]; then\n"
+    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list log show undo fsck complete' -- \"$cur\"))\n"
+    "        return\n"
+    "    fi\n"
+    "    case $cur in -*)\n"
+    "        COMPREPLY=($(compgen -W '-i -m -c --all --origin --paths --force --role --roles --domain' -- \"$cur\"))\n"
+    "        return ;; esac\n"
+    "    case $cmd in\n"
+    "        set|rm|get|list|log)\n"
+    "            local IFS=$'\\n'\n"
+    "            COMPREPLY=($(timeout 0.2 cnc complete \"$cur\" 2>/dev/null))\n"
+    "            [[ ${#COMPREPLY[@]} -eq 1 && ${COMPREPLY[0]} == *[.[] ]] && compopt -o nospace ;;\n"
+    "        use) COMPREPLY=($(compgen -W \"$(ls \"${CNC_HOME:-/var/lib/cnc}\" 2>/dev/null)\" -- \"$cur\")) ;;\n"
+    "        batch) COMPREPLY=($(compgen -f -- \"$cur\")) ;;\n"
+    "    esac\n"
+    "}\n"
+    "complete -F _cnc cnc\n";
+
+int main(int argc, char **argv)
+{
+    opts_t o;
+    const char *cmd;
+    char *cluster = NULL;
+    int rc;
+
+    if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help") || !strcmp(argv[1], "help")) {
+        fputs(usage_text, argc < 2 ? stderr : stdout);
+        return argc < 2 ? 2 : 0;
+    }
+    if (!strcmp(argv[1], "--bash-completion")) {
+        fputs(bash_completion, stdout);
+        return 0;
+    }
+    if (!strcmp(argv[1], "--version")) {
+        printf("cnc %s\n", CNC_VERSION);
+        return 0;
+    }
+    parse_opts(argc, argv, &o);
+    if (!o.args.n)
+        die("no command (see cnc --help)");
+    cmd = o.args.v[0];
+
+    if (!strcmp(cmd, "init"))
+        rc = cmd_init(&o);
+    else if (!strcmp(cmd, "use"))
+        rc = cmd_use(&o);
+    else {
+        cluster = current_cluster(&o);
+        if (!strcmp(cmd, "group"))
+            rc = cmd_group(&o, cluster);
+        else if (!strcmp(cmd, "node"))
+            rc = cmd_node(&o, cluster);
+        else if (!strcmp(cmd, "set"))
+            rc = cmd_set_rm(&o, cluster, 1);
+        else if (!strcmp(cmd, "rm"))
+            rc = cmd_set_rm(&o, cluster, 0);
+        else if (!strcmp(cmd, "batch"))
+            rc = cmd_batch(&o, cluster);
+        else if (!strcmp(cmd, "get"))
+            rc = cmd_get(&o, cluster);
+        else if (!strcmp(cmd, "list"))
+            rc = cmd_list(&o, cluster);
+        else if (!strcmp(cmd, "log"))
+            rc = cmd_log(&o, cluster);
+        else if (!strcmp(cmd, "show"))
+            rc = cmd_show(&o, cluster);
+        else if (!strcmp(cmd, "undo"))
+            rc = cmd_undo(&o, cluster);
+        else if (!strcmp(cmd, "fsck"))
+            rc = cmd_fsck(&o, cluster);
+        else if (!strcmp(cmd, "complete"))
+            rc = cmd_complete(&o, cluster);
+        else
+            die("unknown command '%s' (see cnc --help)", cmd);
+    }
+    free(cluster);
+    free(o.args.v);
+    return rc;
+}

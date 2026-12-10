@@ -1,0 +1,60 @@
+/* util.h - memory, strings and small helpers used everywhere in cnc */
+#ifndef CNC_UTIL_H
+#define CNC_UTIL_H
+
+#include <stddef.h>
+#include <stdarg.h>
+
+void *xmalloc(size_t n);
+void *xcalloc(size_t n, size_t m);
+void *xrealloc(void *p, size_t n);
+char *xstrdup(const char *s);
+char *xstrndup(const char *s, size_t n);
+char *xasprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+
+/* growable string */
+typedef struct {
+    char *s;
+    size_t len, cap;
+} sb_t;
+
+void sb_addn(sb_t *b, const char *s, size_t n);
+void sb_add(sb_t *b, const char *s);
+void sb_addc(sb_t *b, char c);
+void sb_addf(sb_t *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+char *sb_take(sb_t *b); /* returns the string (never NULL) and resets b */
+void sb_free(sb_t *b);
+
+/* growable array of strings */
+typedef struct {
+    char **v;
+    int n, cap;
+} strv_t;
+
+void strv_push(strv_t *a, char *s); /* takes ownership */
+int strv_find(const strv_t *a, const char *s);
+void strv_free(strv_t *a);
+strv_t strv_split(const char *s, char sep); /* empty fields dropped */
+char *strv_join(const strv_t *a, const char *sep);
+
+/* journal field escaping: \\ \t \n; NULL is written as "\-" */
+char *field_escape(const char *s);
+char *field_unescape(const char *s); /* "\-" gives NULL */
+
+int is_int(const char *s);
+char *trim(char *s); /* in place */
+
+/* "64G" -> bytes; returns 0 if s is not a number with an optional K/M/G/T/P suffix */
+int parse_quantity(const char *s, double *out);
+
+/* split at '.' outside [...] and "...": offsets of segment starts and ends */
+typedef struct {
+    int n;
+    int *start, *end;
+} segs_t;
+
+int split_path(const char *s, segs_t *out); /* -1 on unbalanced brackets */
+void segs_free(segs_t *s);
+
+#endif
