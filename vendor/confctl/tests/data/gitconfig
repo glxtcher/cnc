@@ -1,0 +1,7 @@
+[user]
+	name = Ada
+	email = ada@example.com
+[remote "origin"]
+	url = git@example.com:ada/project.git
+[alias]
+	lg = log --oneline

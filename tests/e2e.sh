@@ -183,5 +183,77 @@ c use prod
 expect "use" "10.0.3.2/16" c get app[1].net.vpc.ipv4
 expect "-c" "10.0.3.2/16" c -c prod get app[1].net.vpc.ipv4
 
+# ---- apply to simulated nodes (needs python3 for confctl) ----
+
+if command -v python3 >/dev/null 2>&1; then
+    l() { "$CNC" -c lab "$@"; }
+    sim=$CNC_HOME/lab/sim
+    l init lab >/dev/null
+    l group add app --roles master,slave -i >/dev/null
+    l group add cache -i >/dev/null
+    l node add app app-1 --role master -i >/dev/null
+    l node add app app-2 --role slave -i >/dev/null
+    l node add cache cache-1 -i >/dev/null
+    cat > "$CNC_HOME/lab.cnc" <<'EOF'
+set app[0].hostname app-1
+set app[0].net.vpc.mac 52:54:00:12:34:56
+set app[0].net.vpc.ipv4 10.0.3.1/16
+set app[1].net.vpc.dev ens19
+set app[1].net.vpc.ipv4 10.0.3.2/16
+set app.nginx.http.server[example.com].listen 80
+set app.nginx.worker_processes 4
+set app.sysctl.vm.swappiness 10
+set cache.varnish.backend[app].host {{ @app[master].net.vpc.addr }}
+set cache[0].hw.ram 16G
+set cache.redis.maxmemory {{ hw.ram / 4 }}
+set app.pkg[nginx].version 1.26
+EOF
+    l batch "$CNC_HOME/lab.cnc" -i >/dev/null || bad "lab batch"
+    contains "status before" "never      7 settings" l status app[0]
+    contains "plan shows confctl lines" "set 'http.server[example.com].listen' '80'" l plan
+    [ -d "$sim" ] && bad "plan wrote files"
+    out=$(l apply -i 2>&1)
+    case $out in *"wrote #"*"3 nodes changed, 0 failed"*) ok ;; *) bad "apply"; echo "$out" >&2 ;; esac
+    case $out in *"pkg has no module yet; not applied"*) ok ;; *) bad "unknown layer reported"; echo "$out" >&2 ;; esac
+    expect "hostname file" "app-1" cat "$sim/app.0/etc/hostname"
+    expect "nginx via confctl" "worker_processes 4;
+http {
+    server {
+        server_name example.com;
+        listen 80;
+    }
+}" cat "$sim/app.0/etc/nginx/nginx.conf"
+    contains "networkd by mac" "MACAddress=52:54:00:12:34:56" cat "$sim/app.0/etc/systemd/network/10-cnc-vpc.network"
+    contains "networkd by name" "Name=ens19" cat "$sim/app.1/etc/systemd/network/10-cnc-vpc.network"
+    contains "networkd address" "Address=10.0.3.2/16" cat "$sim/app.1/etc/systemd/network/10-cnc-vpc.network"
+    expect "sysctl" "# written by cnc; change it with cnc
+vm.swappiness = 10" cat "$sim/app.1/etc/sysctl.d/90-cnc.conf"
+    expect "calc from facts" "maxmemory 4G" cat "$sim/cache.0/etc/redis/redis.conf"
+    contains "reference without prefix" '.host = "10.0.3.1";' cat "$sim/cache.0/etc/varnish/default.vcl"
+    contains "skipped layer stays pending" "1 setting" l status app[0]
+    contains "other node up to date" "up to date" l status cache
+
+    # hand edits on the node survive: confctl changes only what cnc sets
+    printf '# local tuning\nevents {\n    worker_connections 512;\n}\n' >> "$sim/app.1/etc/nginx/nginx.conf"
+    l set app[0].net.vpc.ipv4 10.0.3.10/16 -i >/dev/null
+    l rm app.nginx.worker_processes -i >/dev/null
+    out=$(l plan 2>&1)
+    case $out in *"varnish.backend[app].host: 10.0.3.1 -> 10.0.3.10"*) ok ;; *) bad "plan follows reference"; echo "$out" >&2 ;; esac
+    l apply -i >/dev/null || bad "second apply"
+    contains "reference applied" '.host = "10.0.3.10";' cat "$sim/cache.0/etc/varnish/default.vcl"
+    out=$(cat "$sim/app.1/etc/nginx/nginx.conf")
+    case $out in *worker_processes\ 4*) bad "rm not applied"; echo "$out" >&2 ;; *) ok ;; esac
+    case $out in *"worker_connections 512"*) ok ;; *) bad "hand edit lost"; echo "$out" >&2 ;; esac
+    contains "apply in log" "cache[0] ok: layers: redis,varnish" l log cache
+    l rm app[0].net.vpc.mac -i >/dev/null
+    contains "net without binding fails" "neither .mac nor .dev" l apply app[0] -i
+    contains "failed layer stays pending" "settings" l status app[0]
+    l set cache[0].hw.ram '{{ rm }}' -i >/dev/null
+    contains "plan names the missing fact" "hw.ram is not known on this node (the agent reports it)" l plan cache
+else
+    echo "e2e: python3 not found; apply tests need it for confctl" >&2
+    bad "python3 missing"
+fi
+
 echo "e2e: $((pass + fail)) checks, $fail failed"
 [ "$fail" -eq 0 ]

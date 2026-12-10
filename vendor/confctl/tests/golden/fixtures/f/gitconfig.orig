@@ -1,0 +1,11 @@
+#my git
+[user]   ;who
+name="Ada"
+      email   =ada@x.org   #mail
+
+
+[core]
+	bare
+[alias]
+	lg = log --oneline \
+  --graph

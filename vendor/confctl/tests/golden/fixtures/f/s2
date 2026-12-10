@@ -1,0 +1,13 @@
+# defaults
+ServerAliveInterval 30
+
+Host * # all
+	Compression  yes
+	ForwardAgent no # never
+
+# work
+# ---
+Host gh github.com
+	User git
+
+	IdentityFile ~/.ssh/k

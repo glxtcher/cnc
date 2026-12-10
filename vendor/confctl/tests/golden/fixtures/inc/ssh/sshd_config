@@ -1,0 +1,5 @@
+Include sshd_config.d/*.conf
+
+Port 22
+PasswordAuthentication yes
+X11Forwarding yes

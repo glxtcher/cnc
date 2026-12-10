@@ -1,0 +1,8 @@
+# ======================== OpenSearch Configuration =========================
+cluster.name: search-cluster
+node.name: "os-node-1"
+network.host: 0.0.0.0
+http.port: 9200
+discovery.type: single-node
+plugins.security.disabled: false
+plugins.security.ssl.http.enabled: true

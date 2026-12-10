@@ -1,0 +1,6 @@
+Host gh
+    User          git
+    IdentityFile  ~/.ssh/k
+    #ForwardAgent yes
+
+    Port 2222

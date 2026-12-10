@@ -1,4 +1,5 @@
 /* unit.c - unit tests for the parts that need no store on disk */
+#include "apply.h"
 #include "journal.h"
 #include "resolve.h"
 #include "sha256.h"
@@ -209,6 +210,15 @@ static void test_resolve(void)
         free(v); free(o);
     }
 
+    /* net.<purpose>.addr is the ipv4 address without its prefix */
+    CHECK(node_value(&c, n0, "net.vpc.addr", &v, &o, &err) == 0);
+    CHECK_STR(v, "10.0.3.1");
+    free(v); free(o);
+    put_setting(&c, LV_GROUP, "lb", NULL, 0, "hosts", "{{ @app[*].net.vpc.addr }}");
+    CHECK(node_value(&c, find_node(&c, "lb.web", 0), "hosts", &v, &o, &err) == 0);
+    CHECK_STR(v, "10.0.3.1, 10.0.3.2");
+    free(v); free(o);
+
     /* a cycle is an error, not a hang */
     put_setting(&c, LV_NODE, "app", NULL, 0, "a", "@app[1].b");
     put_setting(&c, LV_NODE, "app", NULL, 1, "b", "{{ @app[0].a }}");
@@ -230,6 +240,33 @@ static void test_resolve(void)
     cluster_free(&c);
 }
 
+static void test_calc(void)
+{
+    kvlist_t st = {0};
+    kv_t kv[2] = {{"hw.ram", "64G", NULL}, {"hw.cpus", "8", NULL}};
+    char *out = NULL, *err = NULL;
+    st.v = kv;
+    st.n = 2;
+    CHECK(eval_calc(&st, "hw.ram / 2", &out, &err) == 0);
+    CHECK_STR(out, "32G");
+    free(out);
+    CHECK(eval_calc(&st, "hw.ram / 3", &out, &err) == 0);
+    CHECK_STR(out, "21G"); /* decimals cut off, as confctl does */
+    free(out);
+    CHECK(eval_calc(&st, "1G / 4", &out, &err) == 0);
+    CHECK_STR(out, "256M"); /* one unit lower when nothing is left before the point */
+    free(out);
+    CHECK(eval_calc(&st, "hw.cpus * 1024 + 10", &out, &err) == 0);
+    CHECK_STR(out, "8202"); /* * before + */
+    free(out);
+    CHECK(eval_calc(&st, "hw.disk / 2", &out, &err) < 0);
+    CHECK(err && strstr(err, "agent reports it"));
+    free(err);
+    err = NULL;
+    CHECK(eval_calc(&st, "hw.ram /2", &out, &err) < 0);
+    free(err);
+}
+
 int main(void)
 {
     test_sha256();
@@ -238,6 +275,7 @@ int main(void)
     test_split();
     test_addr();
     test_resolve();
+    test_calc();
     printf("unit: %d checks, %d failed\n", runs, fails);
     return fails ? 1 : 0;
 }

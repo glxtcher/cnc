@@ -1,0 +1,8 @@
+[Unit]
+Description=Demo
+
+[Service]
+# start
+ExecStart=/usr/bin/demo \
+    --flag
+Restart=always

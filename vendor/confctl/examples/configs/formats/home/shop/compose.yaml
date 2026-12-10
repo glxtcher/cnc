@@ -1,0 +1,24 @@
+# the stack of the shop
+services:
+  web:
+    image: nginx:1.25
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on: [app]
+  app:
+    image: registry.example.com/shop/app:2.3.1
+    environment:
+      DATABASE_URL: postgres://shop@db/shop
+      LOG_LEVEL: debug
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+  db:
+    image: postgres:16
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+
+volumes:
+  dbdata: {}

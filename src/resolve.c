@@ -283,8 +283,25 @@ int node_value(cluster_t *c, const node_t *n, const char *path, char **value, ch
     *value = NULL;
     *origin = NULL;
     raw = raw_node_value(c, n, path, origin);
-    if (!raw)
+    if (!raw) {
+        /* net.<purpose>.addr: the ipv4 address without its /prefix, for configs that want a host */
+        size_t pl = strlen(path);
+        if (!strncmp(path, "net.", 4) && pl > 9 && !strcmp(path + pl - 5, ".addr")) {
+            char *ip = xasprintf("%.*s.ipv4", (int)(pl - 5), path);
+            char *v = NULL;
+            int r;
+            free(*origin);
+            *origin = NULL;
+            r = node_value(c, n, ip, &v, origin, err);
+            free(ip);
+            if (r != 0)
+                return r;
+            v[strcspn(v, "/")] = 0;
+            *value = v;
+            return 0;
+        }
         return 1;
+    }
     key = xasprintf("%s[%d].%s", n->group, n->index, path);
     if (push(key, err) < 0) {
         free(key);

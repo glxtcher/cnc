@@ -1,0 +1,14 @@
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  },
+  "dns": ["192.0.2.53"],
+  "insecure-registries": ["registry.example.com:5000"],
+  "hosts": ["unix:///var/run/docker.sock", "tcp://0.0.0.0:2375"],
+  "default-address-pools": [
+    {"base": "172.30.0.0/16", "size": 24}
+  ],
+  "features": {"buildkit": true}
+}

@@ -1,0 +1,35 @@
+# ======================== Elasticsearch Configuration =========================
+#
+# ---------------------------------- Cluster -----------------------------------
+#
+cluster.name: my-application
+#
+# ------------------------------------ Node ------------------------------------
+#
+node.name: node-1
+node.roles: [ master, data ]
+#
+# ----------------------------------- Paths ------------------------------------
+#
+path:
+  data: /var/lib/elasticsearch
+  logs: /var/log/elasticsearch
+#
+# ---------------------------------- Network -----------------------------------
+#
+#network.host: 192.168.0.1
+http.port: 9200
+#
+# --------------------------------- Discovery ----------------------------------
+#
+discovery.seed_hosts:
+  - host1
+  - host2
+cluster.initial_master_nodes: ["node-1"]
+#
+# ---------------------------------- Security ----------------------------------
+#
+xpack.security.enabled: true
+xpack.security.http.ssl:
+  enabled: true
+  keystore.path: certs/http.p12

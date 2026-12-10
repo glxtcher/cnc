@@ -1,0 +1,29 @@
+http {
+    server {
+        listen        one.example.com;
+        server_name   one.example.com  www.one.example.com;
+
+        access_log   /var/log/nginx.access_log  main;
+
+        location /download/ {
+            valid_referers  none  blocked  server_names  *.example.com;
+
+            if ($invalid_referer) {
+                #rewrite   ^/   http://www.example.com/;
+                return   403;
+            }
+
+            #rewrite_log  on;
+
+            root         /spool/www;
+            #autoindex    on;
+            access_log   /var/log/nginx-download.access_log  download;
+        }
+
+        location /single {
+            root      /spool/www;
+
+            access_log     /var/log/nginx-download.access_log  download;
+        }
+    }
+}

@@ -1,0 +1,3 @@
+[core]
+	whitespace = trailing-space,space-before-tab
+	pager = "less -R"

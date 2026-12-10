@@ -1,0 +1,20 @@
+[Unit]
+Description=Varnish Cache, a high-performance HTTP accelerator
+After=network-online.target nss-lookup.target
+
+[Service]
+Type=forking
+KillMode=mixed
+LimitNOFILE=131072
+LimitMEMLOCK=85983232
+TimeoutStartSec=90
+ExecStart=/usr/sbin/varnishd \
+          -a :6081 \
+          -a localhost:8443,PROXY \
+          -p feature=+http2 \
+          -f /etc/varnish/default.vcl \
+          -s malloc,256m
+ExecReload=/usr/sbin/varnishreload
+
+[Install]
+WantedBy=multi-user.target

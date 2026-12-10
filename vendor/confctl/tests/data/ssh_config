@@ -1,0 +1,10 @@
+# defaults
+Compression no
+
+Host github.com
+    User git
+    IdentityFile ~/.ssh/id_github
+
+Host old-box
+    User root
+    Port 2222

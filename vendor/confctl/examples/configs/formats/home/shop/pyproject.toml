@@ -1,0 +1,14 @@
+[project]
+name = "shop"
+version = "2.3"
+requires-python = ">=3.10"
+dependencies = [
+    "flask>=3",
+    "psycopg[binary]",
+]
+
+[project.scripts]
+shop = "shop.cli:main"
+
+[tool.pytest.ini_options]
+addopts = "-q"

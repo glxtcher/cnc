@@ -1,0 +1,18 @@
+[user]
+	name = Ada Example
+	email = ada@example.com
+[core]
+	editor = vim
+	autocrlf = input
+[init]
+	defaultBranch = main
+[alias]
+	st = status -sb
+	lg = log --oneline --graph --decorate
+[remote "origin"]
+	url = git@git.example.com:ada/notes.git
+	fetch = +refs/heads/*:refs/remotes/origin/*
+[http "https://legacy.example.org/"]
+	sslVerify = false
+[include]
+	path = ~/.config/git/work.inc
