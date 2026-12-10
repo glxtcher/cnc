@@ -55,6 +55,8 @@ make check      # the C tests under AddressSanitizer and UndefinedBehaviorSaniti
 make install    # to /usr/local, or PREFIX=...; confctl goes to PREFIX/lib/cnc/confctl
 ```
 
+Vendored: confctl in `vendor/confctl` and Monocypher (X25519,
+ChaCha20-Poly1305, BLAKE2b; BSD-2 or CC0) in `vendor/monocypher`.
 confctl is vendored in `vendor/confctl`; `vendor/confctl/COMMIT` names the
 confctl commit it was taken from. cnc runs `$CNC_CONFCTL` if set, else the
 installed or vendored copy, else `confctl` from PATH.
@@ -108,6 +110,11 @@ records the old and the new value, which is what `cnc undo` uses.
 Done: addresses, groups, roles and nodes, inheritance, references, the plan
 per node, the journal, `log`, `show`, `undo`, `fsck`, `batch`, shell
 completion, `plan` / `apply` / `status` on simulated nodes.
+
+The wire protocol is in place: a Noise handshake (`Noise_IK_25519_ChaChaPoly_BLAKE2b`
+for enrolled agents, `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2b` with a one-time
+token for enrollment), then framed, typed messages with TLV bodies
+(`src/conn.h`). The Noise code passes cacophony's test vectors.
 
 Next: the agent (`cncd`, on libtp) and its Noise protocol, which also carries
 completion from any node; then maintenance (drain,

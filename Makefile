@@ -14,8 +14,9 @@ LDFLAGS ?=
 CNC_CFLAGS := -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Wshadow -Wno-unused-parameter
 
 BUILD   := build
-SRC     := src/util.c src/sha256.c src/model.c src/resolve.c src/journal.c src/apply.c
-OBJ     := $(SRC:src/%.c=$(BUILD)/%.o)
+SRC     := src/util.c src/sha256.c src/model.c src/resolve.c src/journal.c src/apply.c src/noise.c src/conn.c
+OBJ     := $(SRC:src/%.c=$(BUILD)/%.o) $(BUILD)/monocypher.o
+LIBS    := -lm -pthread
 TESTS   := tests/unit.c
 
 .PHONY: all test unit e2e confctl-test check install clean
@@ -28,17 +29,25 @@ $(BUILD)/%.o: src/%.c src/*.h | $(BUILD)
 $(BUILD):
 	mkdir -p $(BUILD)
 
+# vendored, with its own (fewer) warnings
+$(BUILD)/monocypher.o: vendor/monocypher/monocypher.c vendor/monocypher/monocypher.h | $(BUILD)
+	$(CC) -std=c99 $(CFLAGS) -c -o $@ $<
+
 bin/cnc: $(OBJ) $(BUILD)/main.o
 	@mkdir -p bin
-	$(CC) $(CNC_CFLAGS) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lm
+	$(CC) $(CNC_CFLAGS) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 
 $(BUILD)/unit: $(TESTS) $(OBJ) src/*.h
-	$(CC) $(CNC_CFLAGS) $(CFLAGS) -Isrc -o $@ $(TESTS) $(OBJ) $(LDFLAGS) -lm
+	$(CC) $(CNC_CFLAGS) $(CFLAGS) -Isrc -o $@ $(TESTS) $(OBJ) $(LDFLAGS) $(LIBS)
+
+$(BUILD)/noise_test: tests/noise_test.c tests/noise_vectors.h $(OBJ) src/*.h
+	$(CC) $(CNC_CFLAGS) $(CFLAGS) -Isrc -o $@ tests/noise_test.c $(OBJ) $(LDFLAGS) $(LIBS)
 
 test: unit e2e confctl-test
 
-unit: $(BUILD)/unit
+unit: $(BUILD)/unit $(BUILD)/noise_test
 	./$(BUILD)/unit
+	./$(BUILD)/noise_test
 
 e2e: bin/cnc
 	sh tests/e2e.sh ./bin/cnc
