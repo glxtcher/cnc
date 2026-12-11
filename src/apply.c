@@ -1,7 +1,11 @@
-/* apply.c - bring nodes to their desired state (simulated nodes for now) */
+/* apply.c - bring nodes to their desired state, on simulated nodes or through their agents */
 #include "apply.h"
+#include "agents.h"
+#include "ctl.h"
+#include "sha256.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -333,6 +337,253 @@ static int desired_state(cluster_t *c, const node_t *nd, kvlist_t *out, char **e
     return 0;
 }
 
+/* ---- nodes with an agent ----
+ *
+ * The files a change touches are fetched from the node into a staging root,
+ * $CNC_HOME/<cluster>/stage/<group>.<index>/, and the same code as for a
+ * simulated node changes them there. What differs then goes to the agent,
+ * each file with the hash of what was read, plus the reloads confctl asked
+ * for (recorded through "cnc __systemctl").
+ */
+
+/* what to fetch for a layer: the app's config files and the ones it includes,
+ * never a whole directory tree (keys and certificates stay on the node) */
+static const char *fetch_globs(const char *layer)
+{
+    static const struct { const char *layer, *globs; } t[] = {
+        {"nginx", "/etc/nginx/*.conf /etc/nginx/mime.types /etc/nginx/conf.d/* /etc/nginx/sites-enabled/* "
+                  "/etc/nginx/modules-enabled/* /etc/nginx/snippets/*"},
+        {"varnish", "/etc/varnish/*.vcl"},
+        {"haproxy", "/etc/haproxy/haproxy.cfg"},
+        {"redis", "/etc/redis/*.conf /etc/redis.conf"},
+        {"mysql", "/etc/mysql/*.cnf /etc/my.cnf /etc/mysql/conf.d/* /etc/mysql/mariadb.conf.d/* "
+                  "/etc/mysql/mysql.conf.d/*"},
+        {"opensearch", "/etc/opensearch/opensearch.yml"},
+        {"elasticsearch", "/etc/elasticsearch/elasticsearch.yml"},
+        {"php", "/etc/php.ini /etc/php/*/fpm/php.ini /etc/php/*/cli/php.ini"},
+        {"sshd", "/etc/ssh/sshd_config /etc/ssh/sshd_config.d/*"},
+        {"docker", "/etc/docker/daemon.json"},
+        {"gitlab", "/etc/gitlab/gitlab.rb"},
+        {"hostname", "/etc/hostname"},
+        {"net", "/etc/systemd/network/10-cnc-*.network"},
+        {"sysctl", "/etc/sysctl.d/90-cnc.conf"},
+        {NULL, NULL},
+    };
+    for (int i = 0; t[i].layer; i++)
+        if (!strcmp(t[i].layer, layer))
+            return t[i].globs;
+    return NULL;
+}
+
+static void rmtree(const char *path)
+{
+    DIR *d = opendir(path);
+    struct dirent *e;
+    if (!d) {
+        unlink(path);
+        return;
+    }
+    while ((e = readdir(d))) {
+        char *p;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+            continue;
+        p = xasprintf("%s/%s", path, e->d_name);
+        if (e->d_type == DT_DIR)
+            rmtree(p);
+        else
+            unlink(p);
+        free(p);
+    }
+    closedir(d);
+    rmdir(path);
+}
+
+/* every file under dir, as paths from the root ("/etc/...") */
+static void list_files(const char *root, const char *dir, strv_t *out)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    size_t rl = strlen(root);
+    if (!d)
+        return;
+    while ((e = readdir(d))) {
+        char *p;
+        struct stat st;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+            continue;
+        p = xasprintf("%s/%s", dir, e->d_name);
+        if (lstat(p, &st) == 0) {
+            if (S_ISDIR(st.st_mode))
+                list_files(root, p, out);
+            else if (S_ISREG(st.st_mode) && !strncmp(p + rl, "/etc/", 5) && !strstr(e->d_name, ".confctl"))
+                strv_push(out, xstrdup(p + rl));
+        }
+        free(p);
+    }
+    closedir(d);
+}
+
+typedef struct {
+    int on;          /* the node has an agent */
+    int reached;     /* its files were fetched */
+    char *err;       /* why not */
+    strv_t paths, hashes; /* what was fetched, and its sha256 */
+    strv_t actions;  /* reload nginx, restart systemd-sysctl, hostname x */
+    char *actions_file;
+} remote_t;
+
+static int remote_fetch(const char *store_dir, const node_t *nd, const strv_t *layers, const char *root,
+                        remote_t *rm)
+{
+    tlv_t t = {0};
+    msg_t reply;
+    int rc;
+
+    for (int i = 0; i < layers->n; i++) {
+        const char *g = fetch_globs(layers->v[i]);
+        strv_t parts;
+        if (!g)
+            continue;
+        parts = strv_split(g, ' ');
+        for (int k = 0; k < parts.n; k++)
+            tlv_add_str(&t, 1, parts.v[k]);
+        strv_free(&parts);
+    }
+    rc = ctl_call(store_dir, nd->group, nd->index, MSG_FETCH, &t, &reply, &rm->err);
+    tlv_free(&t);
+    if (rc < 0)
+        return -1;
+    if (reply.type != MSG_FILE) {
+        rm->err = xstrdup("the agent answered FETCH with something else");
+        msg_free(&reply);
+        return -1;
+    }
+    for (int i = 0;; i++) {
+        char *path = tlv_get_str(reply.body, reply.len, 1, i), *full, *err = NULL, hex[65];
+        const uint8_t *data;
+        size_t len;
+        if (!path)
+            break;
+        if (strncmp(path, "/etc/", 5) || strstr(path, "/../") || tlv_get(reply.body, reply.len, 2, i, &data, &len) < 0) {
+            free(path);
+            continue;
+        }
+        full = xasprintf("%s%s", root, path);
+        *strrchr(full, '/') = 0;
+        if (mkdirs(full, &err) == 0)
+            full[strlen(full)] = '/';
+        if (err || write_file_atomic(full, data, len, (int)tlv_get_u32(reply.body, reply.len, 3, i)) < 0) {
+            rm->err = err ? err : xasprintf("cannot write %s: %s", full, strerror(errno));
+            free(full);
+            free(path);
+            msg_free(&reply);
+            return -1;
+        }
+        sha256_hex(data, len, hex);
+        strv_push(&rm->paths, path);
+        strv_push(&rm->hashes, xstrdup(hex));
+        free(full);
+    }
+    msg_free(&reply);
+    return 0;
+}
+
+/* sends what changed in the staging root; 0 when the agent applied it */
+static int remote_push(const char *store_dir, const node_t *nd, const char *root, int record, remote_t *rm)
+{
+    strv_t now = {0};
+    tlv_t t = {0};
+    msg_t reply;
+    int nfiles = 0, rc = -1;
+    char *acts;
+
+    tlv_add_u32(&t, 1, (uint32_t)record);
+    list_files(root, root, &now);
+    for (int i = 0; i < now.n; i++) {
+        char *full = xasprintf("%s%s", root, now.v[i]), hex[65];
+        size_t len;
+        char *data = read_file(full, &len);
+        int k = strv_find(&rm->paths, now.v[i]);
+        free(full);
+        if (!data)
+            continue;
+        sha256_hex(data, len, hex);
+        if (k < 0 || strcmp(rm->hashes.v[k], hex)) {
+            tlv_add_str(&t, 2, now.v[i]);
+            tlv_add_str(&t, 3, k < 0 ? "" : rm->hashes.v[k]);
+            tlv_add_str(&t, 4, "write");
+            tlv_add(&t, 5, (const uint8_t *)data, len);
+            printf("      -> %s\n", now.v[i]);
+            nfiles++;
+        }
+        free(data);
+    }
+    for (int k = 0; k < rm->paths.n; k++)
+        if (strv_find(&now, rm->paths.v[k]) < 0) {
+            tlv_add_str(&t, 2, rm->paths.v[k]);
+            tlv_add_str(&t, 3, rm->hashes.v[k]);
+            tlv_add_str(&t, 4, "remove");
+            tlv_add(&t, 5, NULL, 0);
+            printf("      -> remove %s\n", rm->paths.v[k]);
+            nfiles++;
+        }
+    /* the reloads confctl asked for, in order, once each */
+    acts = rm->actions_file ? read_file(rm->actions_file, NULL) : NULL;
+    if (acts) {
+        char *save = NULL;
+        for (char *l = strtok_r(acts, "\n", &save); l; l = strtok_r(NULL, "\n", &save))
+            if (strv_find(&rm->actions, l) < 0)
+                strv_push(&rm->actions, xstrdup(l));
+        free(acts);
+    }
+    if (!nfiles && !rm->actions.n) {
+        printf("      nothing to send: the node's files already say this\n");
+        rc = 0;
+        goto out;
+    }
+    for (int i = 0; i < rm->actions.n; i++)
+        tlv_add_str(&t, 6, rm->actions.v[i]);
+    if (ctl_call(store_dir, nd->group, nd->index, MSG_APPLY, &t, &reply, &rm->err) < 0)
+        goto out;
+    {
+        char *st = tlv_get_str(reply.body, reply.len, 1, 0);
+        for (int i = 0;; i++) {
+            char *l = tlv_get_str(reply.body, reply.len, 2, i);
+            if (!l)
+                break;
+            printf("      node: %s\n", l);
+            if (!rm->err && st && strcmp(st, "ok"))
+                rm->err = xstrdup(l);
+            free(l);
+        }
+        if (reply.type == MSG_RESULT && st && !strcmp(st, "ok"))
+            rc = 0;
+        else if (!rm->err)
+            rm->err = xstrdup("the agent did not apply it");
+        free(st);
+    }
+    msg_free(&reply);
+out:
+    tlv_free(&t);
+    strv_free(&now);
+    return rc;
+}
+
+static void remote_free(remote_t *rm)
+{
+    free(rm->err);
+    strv_free(&rm->paths);
+    strv_free(&rm->hashes);
+    strv_free(&rm->actions);
+    if (rm->actions_file) {
+        unlink(rm->actions_file);
+        free(rm->actions_file);
+    }
+    memset(rm, 0, sizeof *rm);
+}
+
+static void sq(sb_t *b, const char *s);
+
 /* ---- running confctl ---- */
 
 const char *confctl_path(void)
@@ -365,7 +616,9 @@ const char *confctl_path(void)
 }
 
 /* runs confctl with /etc moved into the node's root; output goes to *out */
-static int run_confctl(const char *root, char *const argv[], const char *input, char **out)
+/* actions: NULL on a simulated node (nothing to reload); else a file where
+ * "cnc __systemctl" notes the reloads confctl asks for, for the agent to do */
+static int run_confctl(const char *root, char *const argv[], const char *input, const char *actions, char **out)
 {
     int in[2], outp[2];
     pid_t pid;
@@ -390,8 +643,18 @@ static int run_confctl(const char *root, char *const argv[], const char *input, 
         close(outp[1]);
         setenv("CONFCTL_ETC", etc, 1);
         setenv("CONFCTL_HISTORY", "off", 1);
-        setenv("CONFCTL_SBIN", "", 1);        /* no application checks on a simulated node */
-        setenv("CONFCTL_SYSTEMCTL", "true", 1); /* and no service reloads */
+        setenv("CONFCTL_SBIN", "", 1); /* the application's own check runs nowhere here */
+        if (actions) {
+            char self[PATH_MAX];
+            ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+            char *cmd;
+            self[sl > 0 ? sl : 0] = 0;
+            cmd = xasprintf("%s __systemctl", self);
+            setenv("CONFCTL_SYSTEMCTL", cmd, 1);
+            setenv("CNC_ACTIONS", actions, 1);
+        } else {
+            setenv("CONFCTL_SYSTEMCTL", "true", 1); /* a simulated node reloads nothing */
+        }
         execvp(argv[0], argv);
         fprintf(stderr, "cannot run %s: %s\n", argv[0], strerror(errno));
         _exit(127);
@@ -566,6 +829,7 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
     strv_t layers = {0}, skipped = {0}, failed = {0};
     char *err = NULL, *root = sim_root(o->store_dir, nd);
     int record, changed = 0;
+    remote_t rm = {0};
 
     if (desired_state(c, nd, &want, &err) < 0) {
         printf("  %s.%s[%d] %s\n    cannot plan: %s\n", c->name, nd->group, nd->index, nd->host, err);
@@ -608,11 +872,40 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
         return 0;
     }
 
-    printf("  %s.%s[%d] %s\n", c->name, nd->group, nd->index, nd->host);
+    {
+        uint8_t k[32];
+        rm.on = agent_key(o->store_dir, nd->group, nd->index, k) == 0;
+    }
+    if (rm.on) {
+        free(root);
+        root = xasprintf("%s/stage/%s.%d", o->store_dir, nd->group, nd->index);
+        rmtree(root);
+        if (mkdirs(root, &err) == 0 && (mkdir(root, 0700) == 0 || errno == EEXIST) &&
+            remote_fetch(o->store_dir, nd, &layers, root, &rm) == 0) {
+            rm.reached = 1;
+            rm.actions_file = xasprintf("%s.actions", root);
+            unlink(rm.actions_file);
+        } else {
+            if (!rm.err)
+                rm.err = err ? err : xasprintf("cannot create %s: %s", root, strerror(errno));
+            else
+                free(err);
+            err = NULL;
+            rmtree(root); /* a dry run then shows the confctl batch */
+        }
+        printf("  %s.%s[%d] %s (agent%s%s)\n", c->name, nd->group, nd->index, nd->host,
+               rm.reached ? "" : ": ", rm.reached ? "" : rm.err);
+    } else {
+        printf("  %s.%s[%d] %s\n", c->name, nd->group, nd->index, nd->host);
+    }
     for (int li = 0; li < layers.n; li++) {
         const char *layer = layers.v[li];
         printf("    %s\n", layer);
         print_diff_lines(&have, &want, layer);
+        if (rm.on && !rm.reached && o->write) {
+            strv_push(&failed, xstrdup(layer)); /* stays pending; said once below */
+            continue;
+        }
 
         if (in_list(apps, layer)) {
             /* one confctl batch per application: the whole change, or nothing */
@@ -649,7 +942,7 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
             }
             {
                 char *argv[] = {(char *)confctl_path(), app, "batch", "-", o->write ? "-i" : "-n",
-                                "--no-reload", NULL};
+                                rm.reached ? "-q" : "--no-reload", NULL};
                 if (o->write && mkdirs(root, &err) == 0) {
                     char *etc = xasprintf("%s/etc", root);
                     mkdirs(etc, &err);
@@ -667,7 +960,8 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
                     rc = 0;
                     out = xstrdup("");
                 } else {
-                    rc = run_confctl(root, argv, batch.s ? batch.s : "", &out);
+                    rc = run_confctl(root, argv, batch.s ? batch.s : "", rm.reached ? rm.actions_file : NULL,
+                                     &out);
                 }
             }
             if (o->verbose || rc != 0) {
@@ -764,6 +1058,36 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
             strv_push(&skipped, xstrdup(layer));
         }
     }
+
+    /* a node with an agent: what changed in the staging root goes to it now */
+    if (rm.on && o->write) {
+        int ok = 0;
+        if (rm.reached) {
+            for (int li = 0; li < layers.n; li++) {
+                const char *l = layers.v[li];
+                const kv_t *h = kv_get(&want, "hostname");
+                if (strv_find(&failed, l) >= 0)
+                    continue;
+                if (!strcmp(l, "hostname") && h)
+                    strv_push(&rm.actions, xasprintf("hostname %s", h->value));
+                else if (!strcmp(l, "net"))
+                    strv_push(&rm.actions, xstrdup("reload systemd-networkd"));
+                else if (!strcmp(l, "sysctl"))
+                    strv_push(&rm.actions, xstrdup("restart systemd-sysctl"));
+            }
+            ok = remote_push(o->store_dir, nd, root, o->record, &rm) == 0;
+        }
+        if (!ok) {
+            printf("      not applied: %s\n", rm.err ? rm.err : "the agent is out of reach");
+            for (int li = 0; li < layers.n; li++)
+                if (strv_find(&failed, layers.v[li]) < 0 && strv_find(&skipped, layers.v[li]) < 0)
+                    strv_push(&failed, xstrdup(layers.v[li]));
+            changed = 0;
+        }
+    }
+    if (rm.on)
+        rmtree(root);
+    remote_free(&rm);
 
     /* the applied state: what we wanted, except layers that failed or were skipped keep their old values */
     if (o->write) {

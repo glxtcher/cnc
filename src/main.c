@@ -2,6 +2,7 @@
 #include "agents.h"
 #include "apply.h"
 #include "conn.h"
+#include "ctl.h"
 #include "journal.h"
 #include "resolve.h"
 #include "serve.h"
@@ -33,7 +34,8 @@ static const char *usage_text =
     "  get ADDR [--origin]                the value; one line per node when several match\n"
     "  list [ADDR] [--origin] [--paths]   stored settings; with a node selector, what nodes end up with\n"
     "  plan [NODES]                       what apply would change on each node\n"
-    "  apply [NODES] [-v]                 bring nodes to the desired state (simulated nodes for now)\n"
+    "  apply [NODES] [-v]                 bring nodes to the desired state: through their agent,\n"
+    "                                     or on a simulated node when none is enrolled\n"
     "  status [NODES]                     per node: last applied record, settings still to apply\n"
     "  log [ADDR]                         the change log, newest first\n"
     "  show ID                            one record as stored\n"
@@ -44,7 +46,7 @@ static const char *usage_text =
     "  enroll GROUP HOST [--role A,B]     add the node if it is new, and print the one-time\n"
     "                                     'cncd enroll' line that binds its agent to it\n"
     "  revoke NODE                        forget the node's agent key; it must enroll again\n"
-    "  agents [NODES]                     enrolled keys, last contact, number of facts\n"
+    "  agents [NODES]                     enrolled keys, online now, last contact, number of facts\n"
     "  serve [--listen ADDR]              serve agents (default :7531, or the port of the\n"
     "                                     cluster setting cnc.controller)\n"
     "  --bash-completion                  print the bash completion script\n"
@@ -1288,9 +1290,13 @@ static int cmd_agents(const opts_t *o, const char *cluster)
     store_t s;
     int *idx = NULL, n;
 
+    strv_t online = {0};
+    int serving;
+
     store_open(&s, cluster, 0);
     n = pick_nodes(&s, o, &idx);
-    printf("%-24s %-14s %-17s %-34s %s\n", "NODE", "HOST", "KEY", "LAST CONTACT", "FACTS");
+    serving = ctl_online(s.dir, &online) == 0;
+    printf("%-24s %-14s %-17s %-7s %-34s %s\n", "NODE", "HOST", "KEY", "ONLINE", "LAST CONTACT", "FACTS");
     for (int i = 0; i < n; i++) {
         node_t *nd = &s.c.nodes[idx[i]];
         uint8_t k[32];
@@ -1310,11 +1316,19 @@ static int cmd_agents(const opts_t *o, const char *cluster)
             snprintf(when, sizeof when, "%s %s", ts, from ? trim(from) : "");
         }
         name = xasprintf("%s.%s[%d]", s.c.name, nd->group, nd->index);
-        printf("%-24s %-14s %-17s %-34s %d\n", name, nd->host, kh, when, nd->fact_paths.n);
+        {
+            char *nn = node_name(nd);
+            printf("%-24s %-14s %-17s %-7s %-34s %d\n", name, nd->host, kh,
+                   !serving ? "?" : strv_find(&online, nn) >= 0 ? "yes" : "no", when, nd->fact_paths.n);
+            free(nn);
+        }
         free(name);
         free(seen);
         free(sp);
     }
+    if (!serving)
+        printf("\n(online is ? while cnc serve is not running)\n");
+    strv_free(&online);
     free(idx);
     store_close(&s);
     return 0;
@@ -1490,6 +1504,24 @@ static const char *bash_completion =
     "}\n"
     "complete -F _cnc cnc\n";
 
+/* confctl's systemctl while it changes a node's files in the staging root:
+ * a unit counts as running (the agent checks for real), and what confctl
+ * would reload or restart is noted for the agent to do */
+static int record_action(int argc, char **argv)
+{
+    const char *file = getenv("CNC_ACTIONS");
+    FILE *f;
+    if (argc >= 3 && !strcmp(argv[2], "is-active"))
+        return 0;
+    if (argc < 4 || !file || (strcmp(argv[2], "reload") && strcmp(argv[2], "restart")))
+        return 0;
+    f = fopen(file, "a");
+    if (!f)
+        return 1;
+    fprintf(f, "%s %s\n", argv[2], argv[3]);
+    return fclose(f) ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     opts_t o;
@@ -1505,6 +1537,8 @@ int main(int argc, char **argv)
         fputs(bash_completion, stdout);
         return 0;
     }
+    if (!strcmp(argv[1], "__systemctl"))
+        return record_action(argc, argv);
     if (!strcmp(argv[1], "--version")) {
         printf("cnc %s\n", CNC_VERSION);
         return 0;

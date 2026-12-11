@@ -12,6 +12,7 @@
 #include "serve.h"
 #include "agents.h"
 #include "conn.h"
+#include "ctl.h"
 #include "io.h"
 #include "journal.h"
 #include "../vendor/libtp/tp.h"
@@ -24,6 +25,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -31,6 +33,8 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -296,6 +300,171 @@ out:
     msg_free(&m);
 }
 
+static threadpool_t *pool;
+
+/* ---- live agent sessions, for requests the command line sends through us ---- */
+
+/* a request to an agent that waits for its answer */
+typedef struct pending {
+    struct pending *next;
+    uint32_t stream;
+    task_t *task;
+    msg_t reply;
+    int failed;
+    atomic_int done;
+} pending_t;
+
+typedef struct session {
+    struct session *next;
+    char *group;
+    int index;
+    conn_t *c;
+    task_mutex lock; /* pend, closed */
+    pending_t *pend;
+    int closed;
+    int refs;        /* under reg_lock */
+} session_t;
+
+static task_mutex reg_lock = TP_MUTEX_INIT;
+static session_t *sessions;
+static atomic_uint next_stream;
+
+/* the task may not have suspended itself yet: try until it has. Yield, not
+ * spin: with one worker it needs ours to get there. */
+static void wake_pending(pending_t *p)
+{
+    while (task_resume(p->task) != 0)
+        task_yield();
+}
+
+static session_t *session_get(const char *group, int index)
+{
+    session_t *s, *found = NULL;
+    task_mutex_lock(&reg_lock);
+    for (s = sessions; s; s = s->next) /* the newest first: a reconnect wins */
+        if (!s->closed && s->index == index && !strcmp(s->group, group)) {
+            found = s;
+            found->refs++;
+            break;
+        }
+    task_mutex_unlock(&reg_lock);
+    return found;
+}
+
+static void session_put(session_t *s)
+{
+    task_mutex_lock(&reg_lock);
+    s->refs--;
+    task_mutex_unlock(&reg_lock);
+}
+
+/* sends a request to the agent and waits for the answer; -1 with *err */
+static int session_call(session_t *s, uint8_t type, const uint8_t *body, size_t len, msg_t *reply, char **err)
+{
+    pending_t p;
+    memset(&p, 0, sizeof p);
+    p.stream = 0x80000000u | (atomic_fetch_add(&next_stream, 1) & 0x7fffffffu);
+    p.task = task_self();
+    atomic_init(&p.done, 0);
+
+    task_mutex_lock(&s->lock);
+    if (s->closed) {
+        task_mutex_unlock(&s->lock);
+        *err = xstrdup("the agent disconnected");
+        return -1;
+    }
+    p.next = s->pend;
+    s->pend = &p;
+    task_mutex_unlock(&s->lock);
+
+    if (conn_send(s->c, type, p.stream, body, len) < 0) {
+        if (!atomic_exchange(&p.done, 1))
+            p.failed = 1;
+        else
+            task_suspend(p.task); /* someone claimed it and is resuming us */
+    } else {
+        task_suspend(p.task); /* the session's reader resumes us */
+    }
+
+    task_mutex_lock(&s->lock);
+    for (pending_t **pp = &s->pend; *pp; pp = &(*pp)->next)
+        if (*pp == &p) {
+            *pp = p.next;
+            break;
+        }
+    task_mutex_unlock(&s->lock);
+    if (p.failed) {
+        *err = xstrdup("the agent disconnected");
+        msg_free(&p.reply);
+        return -1;
+    }
+    if (p.reply.type == MSG_ERROR) {
+        char *e = tlv_get_str(p.reply.body, p.reply.len, 1, 0);
+        *err = xasprintf("agent: %s", e ? e : "error");
+        free(e);
+        msg_free(&p.reply);
+        return -1;
+    }
+    *reply = p.reply;
+    return 0;
+}
+
+/* an answer to one of our requests: 1 if it was one */
+static int session_deliver(session_t *s, msg_t *m)
+{
+    pending_t *p;
+    if (!(m->stream & 0x80000000u))
+        return 0;
+    task_mutex_lock(&s->lock);
+    for (p = s->pend; p; p = p->next)
+        if (p->stream == m->stream && !atomic_exchange(&p->done, 1))
+            break;
+    if (p) {
+        p->reply = *m;
+        memset(m, 0, sizeof *m);
+    }
+    task_mutex_unlock(&s->lock);
+    if (p)
+        wake_pending(p);
+    return 1; /* an answer nobody waits for any more is dropped */
+}
+
+static void session_end(session_t *s)
+{
+    pending_t *wake[64];
+    int n;
+    task_mutex_lock(&reg_lock);
+    for (session_t **pp = &sessions; *pp; pp = &(*pp)->next)
+        if (*pp == s) {
+            *pp = s->next;
+            break;
+        }
+    task_mutex_unlock(&reg_lock);
+    do {
+        n = 0;
+        task_mutex_lock(&s->lock);
+        s->closed = 1;
+        for (pending_t *p = s->pend; p && n < 64; p = p->next)
+            if (!atomic_exchange(&p->done, 1)) {
+                p->failed = 1;
+                wake[n++] = p;
+            }
+        task_mutex_unlock(&s->lock);
+        for (int i = 0; i < n; i++)
+            wake_pending(wake[i]);
+    } while (n == 64);
+    /* callers still holding it finish first: they live on our stack */
+    for (;;) {
+        int refs;
+        task_mutex_lock(&reg_lock);
+        refs = s->refs;
+        task_mutex_unlock(&reg_lock);
+        if (!refs)
+            break;
+        task_sleep_ms(10);
+    }
+}
+
 /* ---- an enrolled agent ---- */
 
 static void facts(client_t *cl, const char *name, const char *group, int index, msg_t *m, conn_t *c)
@@ -406,6 +575,7 @@ static void agent_session(client_t *cl, conn_t *c)
     char *group = NULL, *name, *seen, *line;
     int index;
     msg_t m;
+    session_t sess;
 
     if (agent_find(srv->store, c->peer, &group, &index) < 0) {
         char kh[65];
@@ -421,8 +591,21 @@ static void agent_session(client_t *cl, conn_t *c)
     free(line);
     logmsg("%s: %s connected", cl->peer, name);
 
+    memset(&sess, 0, sizeof sess);
+    sess.group = group;
+    sess.index = index;
+    sess.c = c;
+    task_mutex_lock(&reg_lock);
+    sess.next = sessions;
+    sessions = &sess;
+    task_mutex_unlock(&reg_lock);
+
     while (conn_recv(c, &m) == 0) {
         tlv_t t = {0};
+        if (session_deliver(&sess, &m)) {
+            msg_free(&m);
+            continue;
+        }
         switch (m.type) {
         case MSG_HELLO:
             tlv_add_str(&t, 1, srv->version);
@@ -448,6 +631,7 @@ static void agent_session(client_t *cl, conn_t *c)
         tlv_free(&t);
         msg_free(&m);
     }
+    session_end(&sess);
     logmsg("%s: %s disconnected", cl->peer, name);
     free(seen);
     free(name);
@@ -474,6 +658,131 @@ static void *client_task(void *arg)
     return NULL;
 }
 
+/* ---- the command line's socket ---- */
+
+static void ctl_answer_error(int fd, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void ctl_answer_error(int fd, const char *fmt, ...)
+{
+    char buf[1024];
+    tlv_t t = {0};
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    tlv_add_str(&t, 1, "error");
+    tlv_add_str(&t, 3, buf);
+    ctl_write(fd, t.buf, t.len);
+    tlv_free(&t);
+}
+
+static void *ctl_client(void *arg)
+{
+    int fd = (int)(intptr_t)arg;
+    uint8_t *req;
+    size_t len;
+
+    while (ctl_read(fd, &req, &len) == 0) {
+        char *op = tlv_get_str(req, len, 1, 0);
+        tlv_t t = {0};
+        if (op && !strcmp(op, "online")) {
+            tlv_add_str(&t, 1, "ok");
+            task_mutex_lock(&reg_lock);
+            for (session_t *s = sessions; s; s = s->next) {
+                char *n = xasprintf("%s[%d]", s->group, s->index);
+                tlv_add_str(&t, 4, n);
+                free(n);
+            }
+            task_mutex_unlock(&reg_lock);
+            ctl_write(fd, t.buf, t.len);
+        } else if (op && !strcmp(op, "call")) {
+            char *group = tlv_get_str(req, len, 2, 0), *err = NULL;
+            int index = (int)tlv_get_u32(req, len, 3, 0);
+            uint8_t type = (uint8_t)tlv_get_u32(req, len, 4, 0);
+            const uint8_t *body = NULL;
+            size_t bl = 0;
+            session_t *s = group ? session_get(group, index) : NULL;
+            msg_t reply;
+            tlv_get(req, len, 5, 0, &body, &bl);
+            if (!s) {
+                ctl_answer_error(fd, "the agent of %s[%d] is not connected", group ? group : "?", index);
+            } else {
+                if (session_call(s, type, body, bl, &reply, &err) < 0) {
+                    ctl_answer_error(fd, "%s", err);
+                } else {
+                    tlv_add_str(&t, 1, "ok");
+                    tlv_add_u32(&t, 2, reply.type);
+                    tlv_add(&t, 3, reply.body, reply.len);
+                    ctl_write(fd, t.buf, t.len);
+                    msg_free(&reply);
+                }
+                session_put(s);
+            }
+            free(err);
+            free(group);
+        } else {
+            ctl_answer_error(fd, "unknown request");
+        }
+        tlv_free(&t);
+        free(op);
+        free(req);
+    }
+    close(fd);
+    return NULL;
+}
+
+static void *ctl_acceptor(void *arg)
+{
+    int lfd = (int)(intptr_t)arg;
+    for (;;) {
+        int fd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        task_t *t;
+        if (fd < 0) {
+            if (errno == EAGAIN || errno == EINTR || errno == ECONNABORTED)
+                io_wait(lfd, POLLIN, -1);
+            else
+                task_sleep_ms(100);
+            continue;
+        }
+        t = task_run(pool, ctl_client, (void *)(intptr_t)fd, 0);
+        if (t)
+            task_detach(t);
+        else
+            close(fd);
+    }
+    return NULL;
+}
+
+/* only the owner of the store may use it: the socket is 0600 */
+static int ctl_listen(const char *store, char **err)
+{
+    struct sockaddr_un a;
+    char *p = ctl_path(store);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    mode_t old;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    if (fd < 0 || strlen(p) >= sizeof a.sun_path) {
+        *err = xasprintf("%s: cannot make a unix socket there", p);
+        goto fail;
+    }
+    strcpy(a.sun_path, p);
+    unlink(p); /* one left by a server that was killed; the store lock is not ours to take */
+    old = umask(077);
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(fd, 64) < 0) {
+        umask(old);
+        *err = xasprintf("%s: %s", p, strerror(errno));
+        goto fail;
+    }
+    umask(old);
+    free(p);
+    return fd;
+fail:
+    if (fd >= 0)
+        close(fd);
+    free(p);
+    return -1;
+}
+
 static void peer_name(const struct sockaddr_storage *ss, char *out, size_t n)
 {
     char h[64] = "?";
@@ -493,7 +802,6 @@ static void peer_name(const struct sockaddr_storage *ss, char *out, size_t n)
     }
 }
 
-static threadpool_t *pool;
 
 static void *acceptor(void *arg)
 {
@@ -618,6 +926,15 @@ int serve_main(const char *store, const char *cluster, const char *listen_spec, 
     hex_encode(srv.pub, 32, kh);
     printf("cnc serve: cluster %s on %s, controller key %.16s\n", cluster, shown, kh);
     fflush(stdout);
+    {
+        int cfd = ctl_listen(store, &err);
+        task_t *ct;
+        if (cfd < 0)
+            die("%s", err);
+        ct = task_run(pool, ctl_acceptor, (void *)(intptr_t)cfd, 0);
+        if (ct)
+            task_detach(ct);
+    }
     t = task_run(pool, acceptor, &srv, 0);
     if (!t)
         die("cannot start the thread pool");

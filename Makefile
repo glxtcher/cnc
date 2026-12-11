@@ -15,7 +15,7 @@ CNC_CFLAGS := -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Wshadow -Wno-unused-para
 
 BUILD   := build
 SRC     := src/util.c src/sha256.c src/model.c src/resolve.c src/journal.c src/apply.c src/noise.c src/conn.c src/io.c \
-           src/agents.c src/serve.c
+           src/agents.c src/serve.c src/ctl.c
 OBJ     := $(SRC:src/%.c=$(BUILD)/%.o) $(BUILD)/monocypher.o $(BUILD)/tp.o
 LIBS    := -lm -pthread -ldl
 TESTS   := tests/unit.c
