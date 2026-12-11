@@ -43,7 +43,8 @@ static const char *usage_text =
     "  maint NODES [--timeout T]          take nodes out of service: drained on every load balancer\n"
     "                                     front they are behind, then cnc.state = maint\n"
     "  ready NODES [--timeout T]          back into service, waiting for the health check (T: 120s)\n"
-    "  log [ADDR]                         the change log, newest first\n"
+    "  log [ADDR]                         the change log, newest first, one line per change:\n"
+    "                                     [time] [user] #record kind: change  # message\n"
     "  show ID                            one record as stored\n"
     "  undo ID [ADDR]                     a new change that takes back record ID (or part of it)\n"
     "  fsck                               check the journal's hash chain\n"
@@ -61,7 +62,8 @@ static const char *usage_text =
     "                                     cluster setting cnc.controller)\n"
     "  --bash-completion                  print the bash completion script\n"
     "\n"
-    "Environment: CNC_HOME (default /var/lib/cnc), CNC_CLUSTER, CNC_USER.\n";
+    "Output is colored on a terminal; --color=always|never|auto, or NO_COLOR=1, changes that.\n"
+    "Environment: CNC_HOME (default /var/lib/cnc), CNC_CLUSTER, CNC_USER, NO_COLOR.\n";
 
 /* ---- options ---- */
 
@@ -79,6 +81,7 @@ typedef struct {
     const char *listen;
     const char *timeout;
     const char *with;  /* --with HOST */
+    const char *color; /* --color[=WHEN] */
     int rolling;    /* --rolling N */
     int canary;     /* --canary N */
     const char *pause;
@@ -125,6 +128,10 @@ static void parse_opts(int argc, char **argv, opts_t *o)
             o->no_drain = 1;
         else if (!strcmp(a, "--with") && i + 1 < argc)
             o->with = argv[++i];
+        else if (!strncmp(a, "--color=", 8))
+            o->color = a + 8;
+        else if (!strcmp(a, "--color"))
+            o->color = "always";
         else if ((!strcmp(a, "-c") || !strcmp(a, "--cluster")) && i + 1 < argc)
             o->cluster = argv[++i];
         else if (!strcmp(a, "--"))
@@ -264,22 +271,41 @@ static const kvlist_t *state_of(cluster_t *c, const states_t *s, const node_t *n
     return NULL;
 }
 
+/* one journal op as text, colored when colors are on */
+static char *op_text(const op_t *o)
+{
+    sb_t b = {0};
+    if (!strcmp(o->verb, "set"))
+        sb_addf(&b, "set %s%s%s: %s%s%s -> %s%s%s", col(C_ADDR), o->f[0], col(C_RESET), o->f[1] ? col(C_OLD) : "",
+                o->f[1] ? o->f[1] : "(none)", o->f[1] ? col(C_RESET) : "", col(C_NEW), o->f[2], col(C_RESET));
+    else if (!strcmp(o->verb, "rm"))
+        sb_addf(&b, "rm  %s%s%s (was %s%s%s)", col(C_ADDR), o->f[0], col(C_RESET), col(C_OLD),
+                o->f[1] ? o->f[1] : "(none)", col(C_RESET));
+    else if (!strcmp(o->verb, "group"))
+        sb_addf(&b, "add group %s%s%s%s%s", col(C_ADDR), o->f[0], col(C_RESET), *o->f[1] ? ", roles " : "", o->f[1]);
+    else if (!strcmp(o->verb, "node"))
+        sb_addf(&b, "add node %s%s[%s]%s %s%s%s", col(C_ADDR), o->f[0], o->f[1], col(C_RESET), o->f[2],
+                *o->f[3] ? ", roles " : "", o->f[3]);
+    else if (!strcmp(o->verb, "init"))
+        sb_addf(&b, "create cluster %s%s%s", col(C_ADDR), o->f[0], col(C_RESET));
+    else if (!strcmp(o->verb, "res")) {
+        int c = !strcmp(o->f[1], "ok") ? C_OK : !strcmp(o->f[1], "failed") ? C_FAIL
+                                              : !strcmp(o->f[1], "partial") ? C_WARN : -1;
+        sb_addf(&b, "%s%s%s %s%s%s: %s", col(C_ADDR), o->f[0], col(C_RESET), col(c), o->f[1], col(C_RESET),
+                o->f[2] ? o->f[2] : "");
+    } else if (!strcmp(o->verb, "host"))
+        sb_addf(&b, "host %s%s%s: %s%s%s -> %s%s%s", col(C_ADDR), o->f[0], col(C_RESET), col(C_OLD), o->f[1],
+                col(C_RESET), col(C_NEW), o->f[2], col(C_RESET));
+    else
+        sb_addf(&b, "%s", o->verb);
+    return sb_take(&b);
+}
+
 static void print_op(const op_t *o)
 {
-    if (!strcmp(o->verb, "set"))
-        printf("set %s: %s -> %s\n", o->f[0], o->f[1] ? o->f[1] : "(none)", o->f[2]);
-    else if (!strcmp(o->verb, "rm"))
-        printf("rm  %s (was %s)\n", o->f[0], o->f[1] ? o->f[1] : "(none)");
-    else if (!strcmp(o->verb, "group"))
-        printf("add group %s%s%s\n", o->f[0], *o->f[1] ? ", roles " : "", o->f[1]);
-    else if (!strcmp(o->verb, "node"))
-        printf("add node %s[%s] %s%s%s\n", o->f[0], o->f[1], o->f[2], *o->f[3] ? ", roles " : "", o->f[3]);
-    else if (!strcmp(o->verb, "init"))
-        printf("create cluster %s\n", o->f[0]);
-    else if (!strcmp(o->verb, "res"))
-        printf("%s %s: %s\n", o->f[0], o->f[1], o->f[2] ? o->f[2] : "");
-    else if (!strcmp(o->verb, "host"))
-        printf("host %s: %s -> %s\n", o->f[0], o->f[1], o->f[2]);
+    char *t = op_text(o);
+    printf("%s\n", t);
+    free(t);
 }
 
 /* prints the plan, checks it, and writes it with -i; returns an exit code */
@@ -335,13 +361,16 @@ static int commit(store_t *s, const opts_t *o, const char *kind, op_t *ops, int 
         for (int k = 0; k < a->n; k++) {
             const kv_t *old = kv_find(b, a->v[k].path);
             if (!old)
-                sb_addf(&lines, "    %s: (none) -> %s\n", a->v[k].path, a->v[k].value);
+                sb_addf(&lines, "    %s%s%s: (none) -> %s%s%s\n", col(C_ADDR), a->v[k].path, col(C_RESET),
+                        col(C_NEW), a->v[k].value, col(C_RESET));
             else if (strcmp(old->value, a->v[k].value))
-                sb_addf(&lines, "    %s: %s -> %s\n", a->v[k].path, old->value, a->v[k].value);
+                sb_addf(&lines, "    %s%s%s: %s%s%s -> %s%s%s\n", col(C_ADDR), a->v[k].path, col(C_RESET),
+                        col(C_OLD), old->value, col(C_RESET), col(C_NEW), a->v[k].value, col(C_RESET));
         }
         for (int k = 0; k < b->n; k++)
             if (!kv_find(a, b->v[k].path))
-                sb_addf(&lines, "    %s: %s -> (none)\n", b->v[k].path, b->v[k].value);
+                sb_addf(&lines, "    %s%s%s: %s%s%s -> (none)\n", col(C_ADDR), b->v[k].path, col(C_RESET),
+                        col(C_OLD), b->v[k].value, col(C_RESET));
         if (lines.len) {
             if (!changed_nodes)
                 printf("\nnodes that change:\n");
@@ -355,7 +384,8 @@ static int commit(store_t *s, const opts_t *o, const char *kind, op_t *ops, int 
         int id = journal_append(s->journal_path, &s->j, author(), kind, o->msg, ops, nops, &err);
         if (id < 0)
             die("%s", err);
-        printf("\nwrote #%d (%d node%s change)\n", id, changed_nodes, changed_nodes == 1 ? "" : "s");
+        printf("\nwrote %s#%d%s (%d node%s change)\n", col(C_ID), id, col(C_RESET), changed_nodes,
+               changed_nodes == 1 ? "" : "s");
     } else {
         printf("\ndry run: add -i to write this as #%d\n", s->j.n + 1);
     }
@@ -747,7 +777,7 @@ static int cmd_get(const opts_t *o, const char *cluster)
         } else {
             printf("%s", v);
             if (o->origin)
-                printf("  # %s", orig);
+                printf("  %s# %s%s", col(C_DIM), orig, col(C_RESET));
             printf("\n");
         }
         free(v);
@@ -770,10 +800,10 @@ static int cmd_get(const opts_t *o, const char *cluster)
             if (r == 0) {
                 found++;
                 if (n > 1)
-                    printf("%s.%s[%d].%s = ", s.c.name, nd->group, nd->index, a.path);
+                    printf("%s%s.%s[%d].%s%s = ", col(C_ADDR), s.c.name, nd->group, nd->index, a.path, col(C_RESET));
                 printf("%s", v);
                 if (o->origin)
-                    printf("  # %s", orig);
+                    printf("  %s# %s%s", col(C_DIM), orig, col(C_RESET));
                 printf("\n");
             }
             free(v);
@@ -897,14 +927,16 @@ static int cmd_list(const opts_t *o, const char *cluster)
             if (i && strcmp(g, prev_group))
                 printf("\n");
             prev_group = g;
-            printf("%s = %s", key, v[i]->value);
+            printf("%s%s%s = %s", col(C_ADDR), key, col(C_RESET), v[i]->value);
             if (o->origin) {
+                printf("%s", col(C_DIM));
                 switch (v[i]->lv) {
                 case LV_CLUSTER: printf("  # cluster %s", s.c.name); break;
                 case LV_GROUP: printf("  # group %s", v[i]->group); break;
                 case LV_ROLE: printf("  # role %s[%s]", v[i]->group, v[i]->role); break;
                 case LV_NODE: printf("  # node %s[%d]", v[i]->group, v[i]->index); break;
                 }
+                printf("%s", col(C_RESET));
             }
             printf("\n");
             free(key);
@@ -926,9 +958,10 @@ static int cmd_list(const opts_t *o, const char *cluster)
             for (int k = 0; k < st.n; k++) {
                 if (!path_under(st.v[k].path, a.path))
                     continue;
-                printf("%s.%s[%d].%s = %s", s.c.name, nd->group, nd->index, st.v[k].path, st.v[k].value);
+                printf("%s%s.%s[%d].%s%s = %s", col(C_ADDR), s.c.name, nd->group, nd->index, st.v[k].path,
+                       col(C_RESET), st.v[k].value);
                 if (o->origin)
-                    printf("  # %s", st.v[k].origin);
+                    printf("  %s# %s%s", col(C_DIM), st.v[k].origin, col(C_RESET));
                 printf("\n");
             }
             kvlist_free(&st);
@@ -964,8 +997,26 @@ static int op_matches(cluster_t *c, const op_t *op, const char *filter)
     }
 }
 
+/* "2026-12-11T01:48:22Z" in local time, "2026-12-11 02:48:22"; as stored if it does not parse */
+static const char *local_time(const char *iso, char out[32])
+{
+    struct tm tm;
+    time_t t;
+    memset(&tm, 0, sizeof tm);
+    if (sscanf(iso, "%d-%d-%dT%d:%d:%dZ", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min,
+               &tm.tm_sec) != 6)
+        return iso;
+    tm.tm_year -= 1900;
+    tm.tm_mon -= 1;
+    t = timegm(&tm);
+    localtime_r(&t, &tm);
+    strftime(out, 32, "%Y-%m-%d %H:%M:%S", &tm);
+    return out;
+}
+
 static int cmd_log(const opts_t *o, const char *cluster)
 {
+    char when[32];
     store_t s;
     const char *filter = o->args.n >= 2 ? o->args.v[1] : NULL;
 
@@ -977,12 +1028,19 @@ static int cmd_log(const opts_t *o, const char *cluster)
             any = op_matches(&s.c, &r->ops[k], filter);
         if (!any)
             continue;
-        printf("#%d %s %s %s%s%s\n", r->id, r->time, r->author, r->kind, r->msg ? ": " : "", r->msg ? r->msg : "");
-        for (int k = 0; k < r->nops; k++) {
+        /* one line per change: [time] [user] #id kind: change  # message */
+        for (int k = r->nops - 1; k >= 0; k--) {
+            char *t;
             if (!op_matches(&s.c, &r->ops[k], filter))
                 continue;
-            printf("    ");
-            print_op(&r->ops[k]);
+            t = op_text(&r->ops[k]);
+            printf("%s[%s]%s %s[%s]%s %s#%d%s %s%s%s: %s", col(C_DIM), local_time(r->time, when),
+                   col(C_RESET), col(C_USER), r->author, col(C_RESET), col(C_ID), r->id, col(C_RESET), col(C_KIND),
+                   r->kind, col(C_RESET), t);
+            if (r->msg)
+                printf("  %s# %s%s", col(C_DIM), r->msg, col(C_RESET));
+            printf("\n");
+            free(t);
         }
     }
     store_close(&s);
@@ -1183,17 +1241,22 @@ static int cmd_status(const opts_t *o, const char *cluster)
         char applied[32], *v = NULL, *orig = NULL, *e = NULL;
         const char *state = "";
         if (node_value(&s.c, nd, "cnc.state", &v, &orig, &e) == 0 && !strcmp(v, "maint"))
-            state = ", in maintenance";
+            state = "in maintenance";
         if (rec)
             snprintf(applied, sizeof applied, "#%d", rec);
         else
             snprintf(applied, sizeof applied, "never");
         if (p < 0)
-            printf("%-24s %-14s %-10s cannot plan (cnc plan %s)%s\n", name, nd->host, applied, name, state);
+            printf("%-24s %-14s %-10s %scannot plan%s (cnc plan %s)", name, nd->host, applied, col(C_FAIL),
+                   col(C_RESET), name);
         else if (p == 0)
-            printf("%-24s %-14s %-10s up to date%s\n", name, nd->host, applied, state);
+            printf("%-24s %-14s %-10s %sup to date%s", name, nd->host, applied, col(C_OK), col(C_RESET));
         else
-            printf("%-24s %-14s %-10s %d setting%s%s\n", name, nd->host, applied, p, p == 1 ? "" : "s", state);
+            printf("%-24s %-14s %-10s %s%d setting%s%s", name, nd->host, applied, col(C_WARN), p, p == 1 ? "" : "s",
+                   col(C_RESET));
+        if (*state)
+            printf(", %s%s%s", col(C_WARN), state, col(C_RESET));
+        printf("\n");
         free(name);
         free(v);
         free(orig);
@@ -2269,7 +2332,7 @@ static const char *bash_completion =
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
-    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen --timeout --rolling --canary --pause --no-drain --with' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen --timeout --rolling --canary --pause --no-drain --with --color=always --color=never' -- \"$cur\"))\n"
     "        return ;; esac\n"
     "    case $cmd in\n"
     "        set|rm|get|list|log|plan|apply|status|maint|ready|replace|bind|revoke|agents)\n"
@@ -2322,6 +2385,7 @@ int main(int argc, char **argv)
         return 0;
     }
     parse_opts(argc, argv, &o);
+    color_init(o.color);
     if (!o.args.n)
         die("no command (see cnc --help)");
     cmd = o.args.v[0];

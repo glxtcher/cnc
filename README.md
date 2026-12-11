@@ -230,6 +230,25 @@ refuses a NIC that another purpose already uses, and removes the other kind of
 binding (`.dev` for a MAC, `.mac` for a name). New disks or more memory need no
 command: they arrive as fact changes in the log and re-plan what uses them.
 
+## Output
+
+`cnc log` prints one line per change, newest first, in local time, and always
+with the user:
+
+```
+[2026-12-11 02:48:22] [root] #7 changeset: add node app[1] app-2, roles slave
+[2026-12-11 02:47:29] [root] #6 changeset: set prod.cnc.controller: (none) -> 10.0.255.1:7531
+[2026-12-11 02:39:10] [root] #5 changeset: set prod.app.nginx.worker_processes: 4 -> 8  # more workers
+```
+
+A record's message comes last, after `#`. `cnc serve` logs its events the same
+way: `[time] [peer or node] what`, including failed handshakes.
+
+On a terminal, output is colored: addresses blue, old values red, new values
+green, users cyan, record ids yellow, origins and messages dim, and ok, pending
+and failed states green, yellow and red. `--color=always|never|auto` or
+`NO_COLOR=1` changes that. Piped output has no colors.
+
 ## The store
 
 `$CNC_HOME/<cluster>/journal` (default `/var/lib/cnc`) is an append-only text

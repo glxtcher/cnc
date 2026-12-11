@@ -154,7 +154,14 @@ fails "{{ rm }} hides group value" c get app[2].nginx.worker_processes
 
 contains "log" "new master address" c log
 contains "log filter" "set prod.app[master].net.vpc.ipv4: 10.0.3.1/16 -> 10.0.3.10/16" c log app[master].net
-id=$(c log app[master].net | head -1 | sed 's/^#\([0-9]*\).*/\1/')
+out=$(c log app[master].net | head -1)
+case $out in "["[0-9][0-9][0-9][0-9]-*"] [tester] #"[0-9]*" changeset: set prod.app[master].net.vpc.ipv4: 10.0.3.1/16 -> 10.0.3.10/16  # new master address") ok ;;
+    *) bad "log line format"; echo "$out" >&2 ;; esac
+case $(c log app[master].net --color=always) in *"$(printf '\033[36m[tester]')"*) ok ;; *) bad "log in color" ;; esac
+case $(c get app[1].net.vpc.ipv4 --origin --color) in *"$(printf '\033[2m# node app[1]')"*) ok ;; *) bad "get origin in color" ;; esac
+case $(c log) in *"$(printf '\033')"*) bad "color when not a terminal" ;; *) ok ;; esac
+fails "bad --color" c log --color=sometimes
+id=$(c log app[master].net | head -1 | awk '{sub("#", "", $4); print $4}')
 contains "show" "sha256=" c show "$id"
 c undo "$id" -i >/dev/null || bad "undo"
 expect "undo restores" "10.0.3.1/16" c get app[master].net.vpc.ipv4
@@ -316,7 +323,7 @@ vm.swappiness = 10" cat "$sim/app.1/etc/sysctl.d/90-cnc.conf"
     contains "replaced node starts over" "never" l status app[0]
     contains "replaced is in maintenance" "in maintenance" l status app[0]
     contains "replace in log" "host app[0]: app-1 -> app-9" l log app[0]
-    fails "replace cannot be undone by undo" l undo "$(l log | awk '/ replace: /{sub("#","",$1); print $1; exit}')"
+    fails "replace cannot be undone by undo" l undo "$(l log | awk '$5 == "replace:" {sub("#", "", $4); print $4; exit}')"
     l set app[0].hw.nic.eth0.mac 52:54:00:00:00:99 -i >/dev/null
     l set app[0].hw.nic.eth1.mac 52:54:00:00:00:98 -i >/dev/null
     expect "bind lists NICs" "lab.app[0] app-9, net.vpc:
@@ -417,6 +424,8 @@ f revoke web[0] -i >/dev/null
 contains "revoked key rejected" "unknown agent key" d run --once
 contains "revoke logged" "revoked: key" f log
 contains "server log" "enrolled as farm.web[0]" cat "$CNC_HOME/serve.log"
+contains "server log format" "] [127.0.0.1:" cat "$CNC_HOME/serve.log"
+contains "handshake failure logged" "handshake failed" cat "$CNC_HOME/serve.log"
 
 # ---- apply through the agent: confctl on the controller, files and reloads on the node ----
 
