@@ -321,7 +321,13 @@ c rm 'app.logs.source[nginx-access].off' -i >/dev/null
 
 expect "complete selector" "cache[0]
 cache[cache-1]" c complete 'cache['
-expect "complete path" "app[0].net.vpc." c complete 'app[0].net.'
+expect "complete path" "app[0].net.backend
+app[0].net.vpc." c complete 'app[0].net.'
+contains "complete pkg unset" "app[0].pkg[" c complete 'app[0].p'
+contains "complete net unset" "app[master].net." c complete 'app[master].n'
+expect "complete pkg field" "app[0].pkg[redis].version" c complete 'app[0].pkg[redis].'
+contains "complete net field" "app[0].net.lan.ipv4" c complete 'app[0].net.lan.'
+contains "complete mon field" "prod.mon.check[root].disk" c complete 'prod.mon.check[root].d'
 contains "complete with cluster" "prod.search[master]" c complete prod.sea
 contains "bash script" "complete -F _cnc cnc" c --bash-completion
 

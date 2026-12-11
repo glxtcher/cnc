@@ -4983,6 +4983,62 @@ static void cand_paths(strv_t *out, const char *word, const char *base, const kv
     }
 }
 
+/* the settings cnc's modules know, offered even when nothing is set yet:
+ * [] is a name the user picks (pkg[nginx]), * one path segment (net.vpc) */
+static const char *const KNOWN[] = {
+    "hostname", "sysctl.", "pkg[].version", "svc[].enabled", "svc[].state",
+    "fw.policy", "fw.allow[]", "fw.deny[]", "net.backend",
+    "net.*.ipv4", "net.*.ipv6", "net.*.gw", "net.*.dns", "net.*.mac", "net.*.dev",
+    "hw.cpus", "hw.ram", "hw.nic.*.mac", "os.id", "os.version", "os.kernel", "os.arch",
+    "mon.for", "mon.check[].disk", "mon.check[].mem", "mon.check[].load", "mon.check[].svc",
+    "mon.check[].http", "mon.check[].tcp", "mon.check[].haproxy", "mon.check[].cmd", "mon.check[].log",
+    "mon.check[].every", "mon.check[].timeout", "mon.check[].warn", "mon.check[].crit",
+    "mon.check[].expect", "mon.check[].for", "mon.check[].source",
+    "mon.notify[].webhook", "mon.notify[].on", "mon.notify[].secret",
+    "logs.source[].path", "logs.source[].journal", "logs.source[].format", "logs.source[].service",
+    "logs.source[].tz", "logs.source[].redact", "logs.source[].off", NULL};
+
+/* KNOWN paths below BASE; a name or segment is filled in from what was typed,
+ * and until it is, the path is offered only up to where it starts */
+static void cand_known(strv_t *out, const char *word, const char *base)
+{
+    size_t bl = strlen(base);
+    const char *rest;
+
+    if (strncmp(word, base, bl) || word[bl] != '.')
+        return;
+    rest = word + bl + 1;
+    for (int i = 0; KNOWN[i]; i++) {
+        sb_t f = {0};
+        const char *t = KNOWN[i];
+        sb_addf(&f, "%s.", base);
+        while (*t) {
+            size_t at = f.len - bl - 1; /* how much of rest the path has used */
+            const char *r = strlen(rest) >= at ? rest + at : NULL;
+            const char *end;
+            if (r && strncmp(rest, f.s + bl + 1, at))
+                r = NULL; /* typed something else; cand_add drops it */
+            if (*t == '[' && t[1] == ']') {
+                if (!r || *r != '[' || !(end = strchr(r, ']'))) {
+                    sb_addc(&f, '[');
+                    break;
+                }
+                sb_addf(&f, "%.*s", (int)(end - r + 1), r);
+                t += 2;
+            } else if (*t == '*') {
+                if (!r || !(end = strchr(r, '.')) || end == r || memchr(r, '[', (size_t)(end - r)))
+                    break;
+                sb_addf(&f, "%.*s", (int)(end - r), r);
+                t++;
+            } else
+                sb_addc(&f, *t++);
+        }
+        if (strcmp(f.s, word)) /* "pkg[" when "pkg[" was typed says nothing new */
+            cand_add(out, word, f.s);
+        sb_free(&f);
+    }
+}
+
 static int cand_cmp(const void *a, const void *b)
 {
     return strcmp(*(char *const *)a, *(char *const *)b);
@@ -5009,9 +5065,11 @@ static int cmd_complete(const opts_t *o, const char *cluster)
             group_t *g = &s.c.groups[i];
             kvlist_t gst = {0};
             cand_add(&out, w, g->name);
+            cand_known(&out, w, g->name);
             for (int r = 0; r < g->roles.n; r++) {
                 char *f = xasprintf("%s[%s]", g->name, g->roles.v[r]);
                 cand_add(&out, w, f);
+                cand_known(&out, w, f);
                 free(f);
             }
             /* group-level paths */
@@ -5040,6 +5098,7 @@ static int cmd_complete(const opts_t *o, const char *cluster)
                     if (node_state(&s.c, nd, &gst, &err) < 0)
                         die("%s", err);
                     cand_paths(&out, w, !strncmp(w, bi, strlen(bi)) ? bi : bh, &gst);
+                    cand_known(&out, w, !strncmp(w, bi, strlen(bi)) ? bi : bh);
                     kvlist_free(&gst);
                 }
                 free(bi);
@@ -5053,6 +5112,7 @@ static int cmd_complete(const opts_t *o, const char *cluster)
                 cand_add(&out, word, f);
                 free(f);
             }
+        cand_known(&out, word, s.c.name);
         if (!*prefix) {
             char *f = xasprintf("%s.", s.c.name);
             cand_add(&out, word, f);
