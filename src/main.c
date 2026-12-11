@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,6 +74,7 @@ static const char *usage_text =
     "                                     cluster setting cnc.controller)\n"
     "  --bash-completion                  print the bash completion script\n"
     "\n"
+    "-o json gives get, list, log, status, versions, drift, logs and agents as JSON.\n"
     "Output is colored on a terminal; --color=always|never|auto, or NO_COLOR=1, changes that.\n"
     "Environment: CNC_HOME (default /var/lib/cnc), CNC_CLUSTER, CNC_USER, NO_COLOR.\n";
 
@@ -96,6 +98,7 @@ typedef struct {
     const char *since; /* --since T */
     int failed;        /* --failed */
     int follow;        /* -f */
+    int json;          /* -o json */
     int rolling;    /* --rolling N */
     int canary;     /* --canary N */
     const char *pause;
@@ -142,7 +145,15 @@ static void parse_opts(int argc, char **argv, opts_t *o)
             o->no_drain = 1;
         else if (!strcmp(a, "--with") && i + 1 < argc)
             o->with = argv[++i];
-        else if (!strcmp(a, "--since") && i + 1 < argc)
+        else if ((!strcmp(a, "-o") || !strcmp(a, "--output")) && i + 1 < argc) {
+            if (strcmp(argv[++i], "json") && strcmp(argv[i], "text"))
+                die("-o %s: json or text", argv[i]);
+            o->json = !strcmp(argv[i], "json");
+        } else if (!strncmp(a, "--output=", 9)) {
+            if (strcmp(a + 9, "json") && strcmp(a + 9, "text"))
+                die("%s: json or text", a);
+            o->json = !strcmp(a + 9, "json");
+        } else if (!strcmp(a, "--since") && i + 1 < argc)
             o->since = argv[++i];
         else if (!strcmp(a, "--failed"))
             o->failed = 1;
@@ -413,6 +424,81 @@ static int commit(store_t *s, const opts_t *o, const char *kind, op_t *ops, int 
     states_free(&aft);
     cluster_free(&after);
     return rc;
+}
+
+/* ---- JSON output: one array per command, built as it goes ---- */
+
+static void json_sep(sb_t *js)
+{
+    sb_add(js, js->len ? ",\n  " : "[\n  ");
+}
+
+static void json_end(sb_t *js)
+{
+    if (!js->len)
+        printf("[]\n");
+    else
+        printf("%s\n]\n", js->s);
+    sb_free(js);
+}
+
+/* {"key": "value", ...} from pairs; a NULL value gives null, a value starting with \001 is raw */
+static void json_objv(sb_t *js, int npairs, va_list ap)
+{
+    sb_addc(js, '{');
+    for (int i = 0; i < npairs; i++) {
+        const char *k = va_arg(ap, const char *), *v = va_arg(ap, const char *);
+        if (i)
+            sb_add(js, ", ");
+        json_str(js, k);
+        sb_add(js, ": ");
+        if (v && v[0] == '\001')
+            sb_add(js, v + 1);
+        else
+            json_str(js, v);
+    }
+    sb_addc(js, '}');
+}
+
+static void json_obj(sb_t *js, int npairs, ...)
+{
+    va_list ap;
+    json_sep(js);
+    va_start(ap, npairs);
+    json_objv(js, npairs, ap);
+    va_end(ap);
+}
+
+/* one object on a line of its own (a stream, as with logs -f) */
+static void json_line(int npairs, ...)
+{
+    va_list ap;
+    sb_t js = {0};
+    va_start(ap, npairs);
+    json_objv(&js, npairs, ap);
+    va_end(ap);
+    printf("%s\n", js.s);
+    sb_free(&js);
+}
+
+/* "\001"-prefixed raw JSON for json_obj: a number, or an array of strings */
+static char *json_num(char buf[24], long v)
+{
+    snprintf(buf, 24, "\001%ld", v);
+    return buf;
+}
+
+static char *json_strv(const strv_t *v)
+{
+    sb_t b = {0};
+    sb_add(&b, "\001[");
+    for (int i = 0; i < v->n; i++) {
+        if (i)
+            sb_add(&b, ", ");
+        json_str(&b, v->v[i]);
+    }
+    sb_addc(&b, ']');
+    return b.s;
 }
 
 /* ---- commands ---- */
@@ -794,6 +880,10 @@ static int cmd_get(const opts_t *o, const char *cluster)
         if (r == 1) {
             fprintf(stderr, "cnc: %s is not set\n", o->args.v[1]);
             rc = 1;
+        } else if (o->json) {
+            sb_t js = {0};
+            json_obj(&js, 3, "address", o->args.v[1], "value", v, "origin", orig);
+            json_end(&js);
         } else {
             printf("%s", v);
             if (o->origin)
@@ -805,6 +895,7 @@ static int cmd_get(const opts_t *o, const char *cluster)
     } else {
         int *idx = NULL;
         int n = addr_nodes(&s.c, &a, &idx, &err), found = 0;
+        sb_t js = {0};
         if (n < 0)
             die("%s", err);
         if (!n) {
@@ -817,7 +908,14 @@ static int cmd_get(const opts_t *o, const char *cluster)
             int r = node_value(&s.c, nd, a.path, &v, &orig, &err);
             if (r < 0)
                 die("%s", err);
-            if (r == 0) {
+            if (r == 0 && o->json) {
+                char *ad = xasprintf("%s.%s[%d].%s", s.c.name, nd->group, nd->index, a.path),
+                     *nn = xasprintf("%s.%s[%d]", s.c.name, nd->group, nd->index);
+                found++;
+                json_obj(&js, 5, "address", ad, "node", nn, "host", nd->host, "value", v, "origin", orig);
+                free(ad);
+                free(nn);
+            } else if (r == 0) {
                 found++;
                 if (n > 1)
                     printf("%s%s.%s[%d].%s%s = ", col(C_ADDR), s.c.name, nd->group, nd->index, a.path, col(C_RESET));
@@ -833,6 +931,9 @@ static int cmd_get(const opts_t *o, const char *cluster)
             fprintf(stderr, "cnc: %s is not set\n", o->args.v[1]);
             rc = 1;
         }
+        if (o->json)
+            json_end(&js);
+        sb_free(&js);
         free(idx);
     }
     addr_free(&a);
@@ -941,6 +1042,23 @@ static int cmd_list(const opts_t *o, const char *cluster)
         }
         sort_ctx = &s.c;
         qsort(v, (size_t)n, sizeof *v, setting_cmp);
+        if (o->json) {
+            sb_t js = {0};
+            for (int i = 0; i < n; i++) {
+                char *key = setting_key(&s.c, v[i]->lv, v[i]->group, v[i]->role, v[i]->index, v[i]->path), *org;
+                switch (v[i]->lv) {
+                case LV_CLUSTER: org = xasprintf("cluster %s", s.c.name); break;
+                case LV_GROUP: org = xasprintf("group %s", v[i]->group); break;
+                case LV_ROLE: org = xasprintf("role %s[%s]", v[i]->group, v[i]->role); break;
+                default: org = xasprintf("node %s[%d]", v[i]->group, v[i]->index); break;
+                }
+                json_obj(&js, 3, "address", key, "value", v[i]->value, "origin", org);
+                free(org);
+                free(key);
+            }
+            json_end(&js);
+            n = 0;
+        }
         for (int i = 0; i < n; i++) {
             const char *g = v[i]->lv == LV_CLUSTER ? "" : v[i]->group;
             char *key = setting_key(&s.c, v[i]->lv, v[i]->group, v[i]->role, v[i]->index, v[i]->path);
@@ -966,6 +1084,7 @@ static int cmd_list(const opts_t *o, const char *cluster)
         /* what the selected nodes end up with */
         int *idx = NULL;
         int n = addr_nodes(&s.c, &a, &idx, &err);
+        sb_t js = {0};
         if (n < 0)
             die("%s", err);
         for (int i = 0; i < n; i++) {
@@ -973,11 +1092,20 @@ static int cmd_list(const opts_t *o, const char *cluster)
             kvlist_t st;
             if (node_state(&s.c, nd, &st, &err) < 0)
                 die("%s", err);
-            if (i)
+            if (i && !o->json)
                 printf("\n");
             for (int k = 0; k < st.n; k++) {
                 if (!path_under(st.v[k].path, a.path))
                     continue;
+                if (o->json) {
+                    char *ad = xasprintf("%s.%s[%d].%s", s.c.name, nd->group, nd->index, st.v[k].path),
+                         *nn = xasprintf("%s.%s[%d]", s.c.name, nd->group, nd->index);
+                    json_obj(&js, 5, "address", ad, "node", nn, "host", nd->host, "value", st.v[k].value, "origin",
+                             st.v[k].origin);
+                    free(ad);
+                    free(nn);
+                    continue;
+                }
                 printf("%s%s.%s[%d].%s%s = %s", col(C_ADDR), s.c.name, nd->group, nd->index, st.v[k].path,
                        col(C_RESET), st.v[k].value);
                 if (o->origin)
@@ -986,6 +1114,8 @@ static int cmd_list(const opts_t *o, const char *cluster)
             }
             kvlist_free(&st);
         }
+        if (o->json)
+            json_end(&js);
         free(idx);
     }
     addr_free(&a);
@@ -1040,6 +1170,8 @@ static int cmd_log(const opts_t *o, const char *cluster)
     store_t s;
     const char *filter = o->args.n >= 2 ? o->args.v[1] : NULL;
 
+    sb_t js = {0};
+
     store_open(&s, cluster, 0);
     for (int i = s.j.n - 1; i >= 0; i--) {
         record_t *r = &s.j.r[i];
@@ -1048,6 +1180,20 @@ static int cmd_log(const opts_t *o, const char *cluster)
             any = op_matches(&s.c, &r->ops[k], filter);
         if (!any)
             continue;
+        if (o->json) {
+            /* one object per record, its changes as the text of each */
+            strv_t ch = {0};
+            char id[24], *chs;
+            for (int k = 0; k < r->nops; k++)
+                if (op_matches(&s.c, &r->ops[k], filter))
+                    strv_push(&ch, op_text(&r->ops[k]));
+            chs = json_strv(&ch);
+            json_obj(&js, 7, "id", json_num(id, r->id), "time", r->time, "author", r->author, "kind", r->kind,
+                     "message", r->msg, "hash", r->hash, "changes", chs);
+            free(chs);
+            strv_free(&ch);
+            continue;
+        }
         /* one line per change: [time] [user] #id kind: change  # message */
         for (int k = r->nops - 1; k >= 0; k--) {
             char *t;
@@ -1063,6 +1209,8 @@ static int cmd_log(const opts_t *o, const char *cluster)
             free(t);
         }
     }
+    if (o->json)
+        json_end(&js);
     store_close(&s);
     return 0;
 }
@@ -1251,9 +1399,12 @@ static int cmd_status(const opts_t *o, const char *cluster)
     store_t s;
     int *idx = NULL, n;
 
+    sb_t js = {0};
+
     store_open(&s, cluster, 0);
     n = pick_nodes(&s, o, &idx);
-    printf("%-24s %-14s %-10s %s\n", "NODE", "HOST", "APPLIED", "PENDING");
+    if (!o->json)
+        printf("%-24s %-14s %-10s %s\n", "NODE", "HOST", "APPLIED", "PENDING");
     for (int i = 0; i < n; i++) {
         node_t *nd = &s.c.nodes[idx[i]];
         int rec = 0, p = node_pending(&s.c, nd, s.dir, &rec);
@@ -1266,7 +1417,13 @@ static int cmd_status(const opts_t *o, const char *cluster)
             snprintf(applied, sizeof applied, "#%d", rec);
         else
             snprintf(applied, sizeof applied, "never");
-        if (p < 0)
+        if (o->json) {
+            /* applied: the record id or null; pending: a count, or null when it cannot be planned */
+            char a[24], pn[24];
+            json_obj(&js, 5, "node", name, "host", nd->host, "applied", rec ? json_num(a, rec) : "\001null",
+                     "pending", p < 0 ? "\001null" : json_num(pn, p), "maintenance",
+                     *state ? "\001true" : "\001false");
+        } else if (p < 0)
             printf("%-24s %-14s %-10s %scannot plan%s (cnc plan %s)", name, nd->host, applied, col(C_FAIL),
                    col(C_RESET), name);
         else if (p == 0)
@@ -1274,14 +1431,17 @@ static int cmd_status(const opts_t *o, const char *cluster)
         else
             printf("%-24s %-14s %-10s %s%d setting%s%s", name, nd->host, applied, col(C_WARN), p, p == 1 ? "" : "s",
                    col(C_RESET));
-        if (*state)
+        if (*state && !o->json)
             printf(", %s%s%s", col(C_WARN), state, col(C_RESET));
-        printf("\n");
+        if (!o->json)
+            printf("\n");
         free(name);
         free(v);
         free(orig);
         free(e);
     }
+    if (o->json)
+        json_end(&js);
     free(idx);
     store_close(&s);
     return 0;
@@ -2159,6 +2319,8 @@ typedef struct {
     time_t since;
     strv_t peers;       /* failed: addresses, without the port */
     int *counts;
+    int json;           /* -o json: into js, or a line per event when following */
+    sb_t js;
 } logs_t;
 
 static int logs_line(logs_t *l, char *line, int print)
@@ -2198,7 +2360,13 @@ static int logs_line(logs_t *l, char *line, int print)
                 return 0;
         }
     }
-    if (print) {
+    if (print && l->json) {
+        const char *st = !strcmp(f[2], "fail") ? "failed" : "ok";
+        if (l->json == 2)
+            json_line(4, "time", f[0], "who", f[1], "status", st, "event", f[3]);
+        else
+            json_obj(&l->js, 4, "time", f[0], "who", f[1], "status", st, "event", f[3]);
+    } else if (print) {
         int bad = !strcmp(f[2], "fail");
         printf("%s[%s]%s %s[%s]%s %s%s%s\n", col(C_DIM), local_time(f[0], when), col(C_RESET), col(C_USER), f[1],
                col(C_RESET), bad ? col(C_FAIL) : "", f[3], bad ? col(C_RESET) : "");
@@ -2267,8 +2435,12 @@ static int cmd_logs(const opts_t *o, const char *cluster)
     }
     path = xasprintf("%s/events", s.dir);
     old = xasprintf("%s.1", path);
+    /* following, JSON is a stream: one object per line */
+    l.json = o->json ? (o->follow ? 2 : 1) : 0;
     logs_file(&l, old);
     logs_file(&l, path);
+    if (l.json == 1)
+        json_end(&l.js);
     if (o->follow) {
         /* what comes after, across a move to events.1 */
         struct stat st;
@@ -2302,7 +2474,7 @@ static int cmd_logs(const opts_t *o, const char *cluster)
             }
         }
     }
-    if (l.failed && l.peers.n) {
+    if (l.failed && l.peers.n && !l.json) {
         printf("\nfailed, by peer:\n");
         for (int pass = 0; pass < l.peers.n; pass++) {
             int best = -1;
@@ -2331,6 +2503,8 @@ static int cmd_versions(const opts_t *o, const char *cluster)
     int *idx = NULL, n;
     char when[32];
 
+    sb_t js = {0};
+
     store_open(&s, cluster, 0);
     n = pick_nodes(&s, o, &idx);
     for (int i = 0; i < n; i++) {
@@ -2338,9 +2512,12 @@ static int cmd_versions(const opts_t *o, const char *cluster)
         fver_t *v;
         int nv = versions_load(s.dir, nd, &v);
         strv_t seen = {0};
+        char *nn;
         if (!nv)
             continue;
-        printf("%s%s.%s[%d]%s %s\n", col(C_ADDR), s.c.name, nd->group, nd->index, col(C_RESET), nd->host);
+        nn = xasprintf("%s.%s[%d]", s.c.name, nd->group, nd->index);
+        if (!o->json)
+            printf("%s%s%s %s\n", col(C_ADDR), nn, col(C_RESET), nd->host);
         /* the current version of each file; with -v every version */
         for (int k = nv - 1; k >= 0; k--) {
             int first = strv_find(&seen, v[k].path) < 0;
@@ -2353,6 +2530,12 @@ static int cmd_versions(const opts_t *o, const char *cluster)
             for (int k = nv - 1; k >= 0; k--) {
                 if (strcmp(v[k].path, seen.v[f]))
                     continue;
+                if (o->json) {
+                    char rec[24];
+                    json_obj(&js, 7, "node", nn, "host", nd->host, "path", v[k].path, "version", v[k].version,
+                             "sha256", strcmp(v[k].sha, "-") ? v[k].sha : NULL, "record", json_num(rec, v[k].record),
+                             "time", v[k].time);
+                } else
                 printf("  %-40s %s%-8s%s #%-5d %s%s%s%s\n", v[k].path, col(C_NEW), v[k].version, col(C_RESET),
                        v[k].record, col(C_DIM), local_time(v[k].time, when), col(C_RESET),
                        strcmp(v[k].sha, "-") ? "" : "  removed");
@@ -2361,7 +2544,10 @@ static int cmd_versions(const opts_t *o, const char *cluster)
             }
         strv_free(&seen);
         versions_free(v, nv);
+        free(nn);
     }
+    if (o->json)
+        json_end(&js);
     free(idx);
     store_close(&s);
     return 0;
@@ -2523,6 +2709,7 @@ static int cmd_drift(const opts_t *o, const char *cluster)
     {
         int *idx = NULL, n, any = 0;
         opts_t o2 = *o;
+        sb_t js = {0};
         store_open(&s, cluster, 0);
         n = pick_nodes(&s, &o2, &idx);
         for (int i = 0; i < n; i++) {
@@ -2530,6 +2717,15 @@ static int cmd_drift(const opts_t *o, const char *cluster)
             drift_t *d;
             char *err = NULL;
             int nd_n = drift_check(s.dir, nd, &d, &err), shown = 0;
+            if (nd_n < 0 && o->json) {
+                char *nn = xasprintf("%s.%s[%d]", s.c.name, nd->group, nd->index);
+                json_obj(&js, 6, "node", nn, "host", nd->host, "path", NULL, "version", NULL, "state", "unknown",
+                         "error", err);
+                free(nn);
+                free(err);
+                rc = 1;
+                continue;
+            }
             if (nd_n < 0) {
                 printf("%s%s.%s[%d]%s %s: %scannot check: %s%s\n", col(C_ADDR), s.c.name, nd->group, nd->index,
                        col(C_RESET), nd->host, col(C_FAIL), err, col(C_RESET));
@@ -2538,6 +2734,15 @@ static int cmd_drift(const opts_t *o, const char *cluster)
                 continue;
             }
             for (int k = 0; k < nd_n; k++) {
+                if (o->json) {
+                    /* every file cnc wrote, ok ones too */
+                    char *nn = xasprintf("%s.%s[%d]", s.c.name, nd->group, nd->index);
+                    json_obj(&js, 5, "node", nn, "host", nd->host, "path", d[k].path, "version", d[k].version,
+                             "state", d[k].state);
+                    free(nn);
+                    any |= strcmp(d[k].state, "ok") != 0;
+                    continue;
+                }
                 if (!strcmp(d[k].state, "ok"))
                     continue;
                 if (!shown++)
@@ -2550,7 +2755,11 @@ static int cmd_drift(const opts_t *o, const char *cluster)
             }
             drift_free(d, nd_n);
         }
-        if (!any && !rc)
+        if (o->json) {
+            json_end(&js);
+            if (any)
+                rc = 1;
+        } else if (!any && !rc)
             printf("no drift: every file cnc wrote is as it wrote it\n");
         else if (any) {
             printf("\ncnc drift adopt NODE FILE -i keeps the node's file; cnc drift revert NODE FILE -i puts cnc's back\n");
@@ -2572,15 +2781,19 @@ static int cmd_agents(const opts_t *o, const char *cluster)
 
     store_open(&s, cluster, 0);
     n = pick_nodes(&s, o, &idx);
+    sb_t js = {0};
     serving = ctl_online(s.dir, &online) == 0;
-    printf("%-24s %-14s %-17s %-7s %-34s %s\n", "NODE", "HOST", "KEY", "ONLINE", "LAST CONTACT", "FACTS");
+    if (!o->json)
+        printf("%-24s %-14s %-17s %-7s %-34s %s\n", "NODE", "HOST", "KEY", "ONLINE", "LAST CONTACT", "FACTS");
     for (int i = 0; i < n; i++) {
         node_t *nd = &s.c.nodes[idx[i]];
         uint8_t k[32];
         char kh[65] = "-", when[96] = "never", *name, *sp, *seen;
-        if (agent_key(s.dir, nd->group, nd->index, k) == 0) {
+        int has_key = agent_key(s.dir, nd->group, nd->index, k) == 0;
+        if (has_key) {
             hex_encode(k, 32, kh);
-            kh[16] = 0;
+            if (!o->json)
+                kh[16] = 0;
         }
         sp = agent_file(s.dir, nd->group, nd->index, "seen");
         seen = read_file(sp, NULL);
@@ -2593,7 +2806,15 @@ static int cmd_agents(const opts_t *o, const char *cluster)
             snprintf(when, sizeof when, "%s %s", ts, from ? trim(from) : "");
         }
         name = xasprintf("%s.%s[%d]", s.c.name, nd->group, nd->index);
-        {
+        if (o->json) {
+            /* the whole key; last contact as "unix-seconds peer" from the agent's seen file */
+            char *nn = node_name(nd), facts[24], at[24], *from = seen ? strchr(seen, ' ') : NULL;
+            json_obj(&js, 7, "node", name, "host", nd->host, "key", has_key ? kh : NULL, "online",
+                     !serving ? "\001null" : strv_find(&online, nn) >= 0 ? "\001true" : "\001false",
+                     "last_contact", seen ? json_num(at, strtol(seen, NULL, 10)) : "\001null", "from",
+                     from ? trim(from) : NULL, "facts", json_num(facts, nd->fact_paths.n));
+            free(nn);
+        } else {
             char *nn = node_name(nd);
             printf("%-24s %-14s %-17s %-7s %-34s %d\n", name, nd->host, kh,
                    !serving ? "?" : strv_find(&online, nn) >= 0 ? "yes" : "no", when, nd->fact_paths.n);
@@ -2603,7 +2824,9 @@ static int cmd_agents(const opts_t *o, const char *cluster)
         free(seen);
         free(sp);
     }
-    if (!serving)
+    if (o->json)
+        json_end(&js);
+    else if (!serving)
         printf("\n(online is ? while cnc serve is not running)\n");
     strv_free(&online);
     free(idx);
@@ -2821,7 +3044,7 @@ int main(int argc, char **argv)
         return 0;
     }
     parse_opts(argc, argv, &o);
-    color_init(o.color);
+    color_init(o.json ? "never" : o.color);
     if (!o.args.n)
         die("no command (see cnc --help)");
     cmd = o.args.v[0];

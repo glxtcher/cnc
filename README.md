@@ -304,6 +304,29 @@ green, users cyan, record ids yellow, origins and messages dim, and ok, pending
 and failed states green, yellow and red. `--color=always|never|auto` or
 `NO_COLOR=1` changes that. Piped output has no colors.
 
+### JSON
+
+`-o json` (or `--output=json`) gives the read commands as a JSON array of
+objects, without colors. Times are UTC as stored, nodes are full addresses:
+
+| command    | one object per | keys |
+|------------|----------------|------|
+| `get`      | node (or the one group value) | `address`, `node`, `host`, `value`, `origin` |
+| `list`     | setting        | `address`, `value`, `origin` (with a node selector also `node`, `host`) |
+| `log`      | record         | `id`, `time`, `author`, `kind`, `message`, `hash`, `changes` (texts) |
+| `status`   | node           | `node`, `host`, `applied` (record id or null), `pending` (count, or null when it cannot be planned), `maintenance` |
+| `versions` | file version   | `node`, `host`, `path`, `version`, `sha256` (null when removed), `record`, `time` |
+| `drift`    | file cnc wrote | `node`, `host`, `path`, `version`, `state` (`ok`, `changed`, `missing`, or `unknown` with `error`) |
+| `logs`     | event          | `time`, `who`, `status` (`ok` or `failed`), `event` |
+| `agents`   | node           | `node`, `host`, `key` (whole), `online` (null while `cnc serve` is not running), `last_contact` (Unix time), `from`, `facts` |
+
+```sh
+cnc status -o json | jq -r '.[] | select(.pending > 0) | .node'
+cnc logs -f -o json    # following, one object per line
+```
+
+`cnc drift -o json` exits 1 on drift, like the text form.
+
 ## The store
 
 `$CNC_HOME/<cluster>/journal` (default `/var/lib/cnc`) is an append-only text

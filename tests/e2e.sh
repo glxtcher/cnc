@@ -47,6 +47,14 @@ fails() {
 
 c() { "$CNC" "$@"; }
 
+# jexpect NAME WANT EXPR CMD...: CMD prints JSON; the Python EXPR over it (as d) must print WANT
+jexpect() {
+    name=$1 want=$2 expr=$3
+    shift 3
+    got=$("$@" 2>/dev/null | python3 -c "import json, sys; d = json.load(sys.stdin); print($expr)" 2>&1)
+    if [ "$got" = "$want" ]; then ok; else bad "$name"; printf '  want: %s\n  got:  %s\n' "$want" "$got" >&2; fi
+}
+
 # ---- building the example cluster ----
 
 c init prod --domain cluster-domain.com >/dev/null || bad "init"
@@ -288,6 +296,22 @@ vm.swappiness = 10" cat "$sim/app.1/etc/sysctl.d/90-cnc.conf"
     fails "diff of an unknown version" l diff app[1] /etc/nginx/nginx.conf 9.9.9
     l set app.nginx.http.server[example.com].listen 81 -i >/dev/null
     contains "a changed value is PATCH" "/etc/nginx/nginx.conf 2.0.0 -> 2.0.1" l apply app[1] -i
+
+    # -o json on the read commands
+    jexpect "json get" "10.0.3.2/16 app-2 lab.app[1]" "d[0]['value'], d[0]['host'], d[0]['node']" l get app[1].net.vpc.ipv4 -o json
+    jexpect "json get several" "2" "len(d)" l get 'app[*].net.vpc.ipv4' --output=json
+    jexpect "json list" "True" "any(x['address'] == 'lab.app[1].net.vpc.ipv4' for x in d)" l list app[1] -o json
+    jexpect "json log" "apply True" "d[0]['kind'], all(isinstance(x['id'], int) for x in d)" l log -o json
+    jexpect "json log has no color" "False" "any('\\x1b' in c for x in d for c in x['changes'])" l --color=always log -o json
+    jexpect "json status" "lab.app[0] False" "d[0]['node'], d[0]['maintenance']" l status -o json
+    jexpect "json versions" "2.0.1" "[x['version'] for x in d if x['node'] == 'lab.app[1]' and x['path'] == '/etc/nginx/nginx.conf'][0]" l versions app[1] -o json
+    jexpect "json versions -v" "1.0.0 2.0.0 2.0.1" "' '.join(sorted(x['version'] for x in d if x['path'] == '/etc/nginx/nginx.conf'))" l versions app[1] -v -o json
+    jexpect "json drift" "ok" "set(x['state'] for x in d).pop()" l drift app[1] -o json
+    echo '# by hand' >> "$sim/app.1/etc/sysctl.d/90-cnc.conf"
+    jexpect "json drift changed" "/etc/sysctl.d/90-cnc.conf" "[x['path'] for x in d if x['state'] != 'ok'][0]" l drift app[1] -o json
+    fails "json drift exits non-zero" l drift app[1] -o json
+    l drift revert app[1] /etc/sysctl.d/90-cnc.conf -i >/dev/null
+    fails "bad output format" l get app[1].net.vpc.ipv4 -o yaml
     l set app.nginx.http.server[example.com].root /srv -i >/dev/null
     contains "an added setting is MINOR" "/etc/nginx/nginx.conf 2.0.1 -> 2.1.0" l apply app[1] -i
     l rm app[0].net.vpc.mac -i >/dev/null
@@ -508,6 +532,21 @@ sleep 0.5
 d run --once >/dev/null 2>&1
 sleep 1
 contains "logs -f" "unknown agent key" cat "$CNC_HOME/follow.out"
+if command -v python3 >/dev/null 2>&1; then
+    jexpect "json logs" "True" "any(x['status'] == 'failed' and 'unknown agent key' in x['event'] for x in d)" f logs -o json
+    jexpect "json logs --failed" "failed" "set(x['status'] for x in d).pop()" f logs --failed -o json
+    jexpect "json agents: revoked has no key" "web-1 None" "d[0]['host'], d[0]['key']" f agents web -o json
+    expect "empty json" "[]" f logs 10.9.9.8 -o json
+    timeout 3 "$CNC" -c farm logs -f -o json > "$CNC_HOME/follow.json" 2>&1 &
+    sleep 0.5
+    d run --once >/dev/null 2>&1
+    sleep 1
+    expect "json logs -f: an object per line" "ok" python3 -c "
+import json, sys
+lines = open(sys.argv[1]).read().splitlines()
+assert lines and all(json.loads(l)['time'] for l in lines)
+print('ok')" "$CNC_HOME/follow.json"
+fi
 contains "server log" "enrolled as farm.web[0]" cat "$CNC_HOME/serve.log"
 contains "server log format" "] [127.0.0.1:" cat "$CNC_HOME/serve.log"
 contains "handshake failure logged" "handshake failed" cat "$CNC_HOME/serve.log"

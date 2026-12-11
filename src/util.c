@@ -471,3 +471,28 @@ fail2:
     errno = e;
     return -1;
 }
+
+void json_str(sb_t *b, const char *s)
+{
+    if (!s) {
+        sb_add(b, "null");
+        return;
+    }
+    sb_addc(b, '"');
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            sb_addc(b, '\\');
+            sb_addc(b, (char)*p);
+        } else if (*p == '\n')
+            sb_add(b, "\\n");
+        else if (*p == '\t')
+            sb_add(b, "\\t");
+        else if (*p == '\r')
+            sb_add(b, "\\r");
+        else if (*p < 0x20)
+            sb_addf(b, "\\u%04x", *p);
+        else
+            sb_addc(b, (char)*p);
+    }
+    sb_addc(b, '"');
+}
