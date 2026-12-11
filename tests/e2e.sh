@@ -293,6 +293,48 @@ vm.swappiness = 10" cat "$sim/app.1/etc/sysctl.d/90-cnc.conf"
     l set lb.front[dns].listen 53 -i >/dev/null
     l set lb.front[dns].back 'app[*]' -i >/dev/null
     contains "udp front" "udp needs another engine than HAProxy" l plan lb
+    l rm lb.front[dns].proto -i >/dev/null
+    l rm lb.front[dns].listen -i >/dev/null
+    l rm lb.front[dns].back -i >/dev/null
+
+    # new hardware: same index, roles and settings; the balancers follow; NICs bound again
+    l set app[0].net.vpc.mac 52:54:00:12:34:56 -i >/dev/null
+    l apply -i >/dev/null 2>&1
+    out=$(l replace app[0] --with app-9 2>&1)
+    case $out in *"host app[0]: app-1 -> app-9"*"hostname: app-1 -> app-9"*"front[web].server[app-9]: (none) -> 10.0.3.10:80 check disabled"*"with -i, also"*) ok ;;
+        *) bad "replace dry run"; echo "$out" >&2 ;; esac
+    fails "replace with a used host" l replace app[0] --with app-2
+    fails "replace with a role name" l replace app[0] --with master
+    out=$(l replace app[0] --with app-9 -i 2>&1)
+    case $out in *"cncd enroll "*"cnc bind app[0].net.vpc"*"cnc apply app[0] -i"*"cnc ready app[0] -i"*) ok ;;
+        *) bad "replace"; echo "$out" >&2 ;; esac
+    expect "replaced host" "app-9" l get app[master].hostname
+    expect "replaced keeps role and settings" "10.0.3.10/16" l get app[master].net.vpc.ipv4
+    expect "new host addresses it" "app-9" l get app[app-9].hostname
+    contains "new server line, disabled" "server app-9 10.0.3.10:80 check disabled" cat "$hcfg"
+    case $(cat "$hcfg") in *"server app-1 "*) bad "old server line left" ;; *) ok ;; esac
+    contains "replaced node starts over" "never" l status app[0]
+    contains "replaced is in maintenance" "in maintenance" l status app[0]
+    contains "replace in log" "host app[0]: app-1 -> app-9" l log app[0]
+    fails "replace cannot be undone by undo" l undo "$(l log | awk '/ replace: /{sub("#","",$1); print $1; exit}')"
+    l set app[0].hw.nic.eth0.mac 52:54:00:00:00:99 -i >/dev/null
+    l set app[0].hw.nic.eth1.mac 52:54:00:00:00:98 -i >/dev/null
+    expect "bind lists NICs" "lab.app[0] app-9, net.vpc:
+  eth0         52:54:00:00:00:99  unbound
+  eth1         52:54:00:00:00:98  unbound" l bind app[0].net.vpc
+    contains "bind refuses an unknown NIC" "reported no NIC 52:54:00:00:00:77" l bind app[0].net.vpc 52:54:00:00:00:77 -i
+    out=$(l bind app[0].net.vpc 52:54:00:00:00:98 -i 2>&1)
+    case $out in *"net.vpc.mac: 52:54:00:12:34:56 -> 52:54:00:00:00:98"*"wrote #"*) ok ;; *) bad "bind by mac"; echo "$out" >&2 ;; esac
+    contains "bound" "eth1         52:54:00:00:00:98  net.vpc" l bind app[0].net.vpc
+    contains "one NIC, one purpose" "already bound to net.vpc" l bind app[0].net.wan eth1
+    out=$(l bind app[0].net.vpc eth0 -i 2>&1)
+    case $out in *"net.vpc.dev: (none) -> eth0"*"rm  lab.app[0].net.vpc.mac"*) ok ;; *) bad "bind by dev"; echo "$out" >&2 ;; esac
+    l apply app[0] -i >/dev/null 2>&1
+    contains "full config on the new host" "app-9" cat "$sim/app.0/etc/hostname"
+    contains "bound network file" "Name=eth0" cat "$sim/app.0/etc/systemd/network/10-cnc-vpc.network"
+    l ready app[0] -i >/dev/null || bad "ready after replace"
+    contains "back in" "server app-9 10.0.3.10:80 check
+" cat "$hcfg"
 else
     echo "e2e: python3 not found; apply tests need it for confctl" >&2
     bad "python3 missing"
@@ -519,6 +561,11 @@ show stat" cat "$CNC_HOME/haproxy.log"
     server=
     contains "server down" "cnc serve is not running" f plan db
     contains "online unknown" "(online is ?" f agents
+    [ -f "$CNC_HOME/farm/agents/db.0.pub" ] || bad "db[0] has a key before replace"
+    contains "replace an enrolled node" "cncd enroll " env CNC_TOKEN_TTL=60 "$CNC" -c farm replace db[0] --with db-9 -i
+    [ -f "$CNC_HOME/farm/agents/db.0.pub" ] && bad "replace left the old agent key"
+    [ -f "$CNC_HOME/farm/nodes/db.0.applied" ] && bad "replace left the applied state"
+    contains "replaced node has no agent" "db-9" f status db
 else
     bad "python3 missing"
 fi

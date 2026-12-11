@@ -49,6 +49,10 @@ static const char *usage_text =
     "  fsck                               check the journal's hash chain\n"
     "  complete WORD                      completion candidates for an address\n"
     "\n"
+    "  replace NODE --with HOST           new hardware for a node: it keeps its index, roles and\n"
+    "                                     settings; the old agent key goes, a token for HOST comes\n"
+    "  bind NODE.net.PURPOSE [MAC|DEV]    bind a network purpose to a NIC; without one, the NICs\n"
+    "                                     the agent reports and what they are bound to\n"
     "  enroll GROUP HOST [--role A,B]     add the node if it is new, and print the one-time\n"
     "                                     'cncd enroll' line that binds its agent to it\n"
     "  revoke NODE                        forget the node's agent key; it must enroll again\n"
@@ -74,6 +78,7 @@ typedef struct {
     const char *cluster;
     const char *listen;
     const char *timeout;
+    const char *with;  /* --with HOST */
     int rolling;    /* --rolling N */
     int canary;     /* --canary N */
     const char *pause;
@@ -118,6 +123,8 @@ static void parse_opts(int argc, char **argv, opts_t *o)
             o->pause = argv[++i];
         else if (!strcmp(a, "--no-drain"))
             o->no_drain = 1;
+        else if (!strcmp(a, "--with") && i + 1 < argc)
+            o->with = argv[++i];
         else if ((!strcmp(a, "-c") || !strcmp(a, "--cluster")) && i + 1 < argc)
             o->cluster = argv[++i];
         else if (!strcmp(a, "--"))
@@ -271,6 +278,8 @@ static void print_op(const op_t *o)
         printf("create cluster %s\n", o->f[0]);
     else if (!strcmp(o->verb, "res"))
         printf("%s %s: %s\n", o->f[0], o->f[1], o->f[2] ? o->f[2] : "");
+    else if (!strcmp(o->verb, "host"))
+        printf("host %s: %s -> %s\n", o->f[0], o->f[1], o->f[2]);
 }
 
 /* prints the plan, checks it, and writes it with -i; returns an exit code */
@@ -935,7 +944,7 @@ static int op_matches(cluster_t *c, const op_t *op, const char *filter)
 {
     if (!filter)
         return 1;
-    if (!strcmp(op->verb, "res")) {
+    if (!strcmp(op->verb, "res") || !strcmp(op->verb, "host")) {
         const char *f = !strncmp(filter, c->name, strlen(c->name)) && filter[strlen(c->name)] == '.'
                             ? filter + strlen(c->name) + 1 : filter;
         size_t n = strlen(f);
@@ -1020,6 +1029,12 @@ static int cmd_undo(const opts_t *o, const char *cluster)
         const char *was_after;
         if (!strcmp(op->verb, "res"))
             continue;
+        if (!strcmp(op->verb, "host")) {
+            if (!filter)
+                die("#%d replaces a node's host; replace it back with cnc replace %s --with %s", id, op->f[0],
+                    op->f[1]);
+            continue;
+        }
         if (!strcmp(op->verb, "group") || !strcmp(op->verb, "node") || !strcmp(op->verb, "init")) {
             if (!filter)
                 die("#%d adds a group or node; undo of those is not supported yet", id);
@@ -1629,16 +1644,36 @@ static char *controller_addr(store_t *s)
     return xasprintf("%s:%d", host, CNC_PORT);
 }
 
+/* a one-time enrollment token for node G[I], and the line to run on HOST */
+static void print_token(store_t *s, const char *group, int index, const char *host)
+{
+    char *err = NULL, *addr, tok[81];
+    uint8_t priv[32], pub[32], id[8], psk[32];
+    int ttl = TOKEN_TTL;
+    const char *e = getenv("CNC_TOKEN_TTL");
+
+    if (e && is_int(e) && atoi(e) > 0)
+        ttl = atoi(e);
+    if (controller_key(s->dir, priv, pub, 1, &err) < 0 || token_create(s->dir, group, index, ttl, id, psk, &err) < 0)
+        die("%s", err);
+    token_format(id, psk, tok);
+    addr = controller_addr(s);
+    printf("\non %s, as root, within %d minute%s (the token works once):\n\n  cncd enroll %s %s\n", host,
+           (ttl + 59) / 60, (ttl + 59) / 60 == 1 ? "" : "s", addr, tok);
+    memset(tok, 0, sizeof tok);
+    memset(psk, 0, sizeof psk);
+    memset(priv, 0, sizeof priv);
+    free(addr);
+}
+
 static int cmd_enroll(const opts_t *o, const char *cluster)
 {
     store_t s;
     group_t *g;
     node_t *nd = NULL;
     const char *host;
-    char *err = NULL, *addr, tok[81];
-    uint8_t priv[32], pub[32], id[8], psk[32], old[32];
-    int index, ttl = TOKEN_TTL;
-    const char *e = getenv("CNC_TOKEN_TTL");
+    uint8_t old[32];
+    int index;
 
     if (o->args.n < 3)
         die("usage: cnc enroll GROUP HOST [--role A,B] [-i]");
@@ -1674,19 +1709,7 @@ static int cmd_enroll(const opts_t *o, const char *cluster)
             return 0;
         }
     }
-    if (e && is_int(e) && atoi(e) > 0)
-        ttl = atoi(e);
-    if (controller_key(s.dir, priv, pub, 1, &err) < 0 ||
-        token_create(s.dir, g->name, index, ttl, id, psk, &err) < 0)
-        die("%s", err);
-    token_format(id, psk, tok);
-    addr = controller_addr(&s);
-    printf("\non %s, as root, within %d minute%s (the token works once):\n\n  cncd enroll %s %s\n", host,
-           (ttl + 59) / 60, (ttl + 59) / 60 == 1 ? "" : "s", addr, tok);
-    memset(tok, 0, sizeof tok);
-    memset(psk, 0, sizeof psk);
-    memset(priv, 0, sizeof priv);
-    free(addr);
+    print_token(&s, g->name, index, host);
     store_close(&s);
     return 0;
 }
@@ -1739,6 +1762,303 @@ static int cmd_revoke(const opts_t *o, const char *cluster)
     op_free(&op);
     free(name);
     free(detail);
+    store_close(&s);
+    return rc;
+}
+
+/* ---- hardware changes ---- */
+
+/* the node-level value stored at G[I].PATH, or NULL */
+static char *node_stored(store_t *s, const node_t *nd, const char *path)
+{
+    char *key = xasprintf("%s[%d].%s", nd->group, nd->index, path), *v;
+    stored_value(s, key, &v);
+    free(key);
+    return v;
+}
+
+static int cmd_replace(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    node_t *nd;
+    group_t *g;
+    op_t *ops = NULL;
+    int nops = 0, rc;
+    char *name, *msg, *hn, *v = NULL, *orig = NULL, *err = NULL, *oldhost;
+    opts_t o2 = *o;
+    strv_t bound = {0};
+
+    if (o->args.n < 2 || !o->with)
+        die("usage: cnc replace NODE --with HOST [-i]");
+    store_open(&s, cluster, o->write);
+    nd = one_node(&s, o->args.v[1]);
+    g = find_group(&s.c, nd->group);
+    if (!strcmp(nd->host, o->with))
+        die("%s[%d] is already %s", nd->group, nd->index, o->with);
+    for (int i = 0; i < s.c.nnodes; i++)
+        if (!strcmp(s.c.nodes[i].host, o->with))
+            die("host %s is already %s[%d]", o->with, s.c.nodes[i].group, s.c.nodes[i].index);
+    if (is_int(o->with) || (g && strv_find(&g->roles, o->with) >= 0) || strpbrk(o->with, " \t[].=\"'"))
+        die("%s cannot be a host name here (an index, a role, or a character addresses use)", o->with);
+    name = xasprintf("%s[%d]", nd->group, nd->index);
+    oldhost = xstrdup(nd->host);
+
+    ops = xrealloc(ops, sizeof(op_t) * 3);
+    ops[nops++] = op_make("host", 3, name, nd->host, o->with);
+    /* a hostname that was the old host's name follows it */
+    hn = node_stored(&s, nd, "hostname");
+    if (hn && !strcmp(hn, nd->host)) {
+        char *key = xasprintf("%s.hostname", name);
+        add_set(&s, key, o->with, 0, &ops, &nops);
+        free(key);
+    }
+    free(hn);
+    /* out of its load balancers until it is set up: cnc ready brings it back */
+    if (!(node_value(&s.c, nd, "cnc.state", &v, &orig, &err) == 0 && !strcmp(v, "maint"))) {
+        char *key = xasprintf("%s.cnc.state", name);
+        add_set(&s, key, "maint", 0, &ops, &nops);
+        free(key);
+    }
+    free(v);
+    free(orig);
+    free(err);
+    err = NULL;
+    /* purposes bound by MAC: the new hardware has other NICs */
+    {
+        kvlist_t st;
+        if (node_state(&s.c, nd, &st, &err) < 0)
+            die("%s", err);
+        for (int i = 0; i < st.n; i++) {
+            const char *p = st.v[i].path;
+            size_t pl = strlen(p);
+            if (!strncmp(p, "net.", 4) && pl > 8 && !strcmp(p + pl - 4, ".mac"))
+                strv_push(&bound, xstrndup(p, pl - 4));
+        }
+        kvlist_free(&st);
+    }
+
+    msg = xasprintf("replace %s %s with %s", name, nd->host, o->with);
+    if (!o->msg)
+        o2.msg = msg;
+    rc = commit(&s, &o2, "replace", ops, nops);
+    if (!o->write) {
+        printf("with -i, also: forget %s's agent key, facts and what was applied to it,\n"
+               "and print a one-time enrollment token for %s\n", oldhost, o->with);
+    } else {
+        const char *ext[] = {"pub", "facts", "seen"};
+        char *p;
+        for (int i = 0; i < 3; i++) {
+            p = agent_file(s.dir, nd->group, nd->index, ext[i]);
+            if (unlink(p) < 0 && errno != ENOENT)
+                die("cannot remove %s: %s", p, strerror(errno));
+            free(p);
+        }
+        /* nothing is applied to the new host yet: the next apply writes the full config */
+        p = xasprintf("%s/nodes/%s.%d.applied", s.dir, nd->group, nd->index);
+        if (unlink(p) < 0 && errno != ENOENT)
+            die("cannot remove %s: %s", p, strerror(errno));
+        free(p);
+        /* the balancers drop the old server line and get the new one, disabled */
+        {
+            lbstep_t *steps = NULL;
+            int ns, *lbs = NULL, nlb = 0, self = (int)(nd - s.c.nodes);
+            for (int i = 0; i < nops; i++)
+                if (op_apply(&s.c, &ops[i], &err) < 0)
+                    die("%s", err);
+            ns = lb_steps(&s.c, &self, 1, &steps, &err);
+            if (ns < 0)
+                die("%s", err);
+            for (int i = 0; i < ns; i++) {
+                int seen = 0;
+                for (int k = 0; k < nlb; k++)
+                    seen |= lbs[k] == steps[i].lb;
+                if (!seen) {
+                    lbs = xrealloc(lbs, sizeof(int) * (size_t)(nlb + 1));
+                    lbs[nlb++] = steps[i].lb;
+                }
+                free(steps[i].front);
+                free(steps[i].host);
+            }
+            free(steps);
+            if (nlb) {
+                apply_opts_t ao;
+                apply_result_t r;
+                memset(&ao, 0, sizeof ao);
+                ao.store_dir = s.dir;
+                ao.write = 1;
+                ao.record = s.j.n;
+                ao.only = "front";
+                printf("\non the load balancers:\n");
+                apply_nodes(&s.c, lbs, nlb, &ao, &r);
+                if (r.nres) {
+                    int id = journal_append(s.journal_path, &s.j, author(), "apply", msg, r.res, r.nres, &err);
+                    if (id < 0)
+                        die("%s", err);
+                    printf("wrote #%d\n", id);
+                }
+                if (r.nodes_failed)
+                    rc = 1;
+                apply_result_free(&r);
+            }
+            free(lbs);
+        }
+        print_token(&s, nd->group, nd->index, o->with);
+        printf("\nthen:\n");
+        for (int i = 0; i < bound.n; i++)
+            printf("  cnc bind %s.%s          bound to the old NIC's MAC: lists the new NICs, then bind one\n",
+                   name, bound.v[i]);
+        printf("  cnc apply %s -i         the full config\n", name);
+        printf("  cnc ready %s -i         back into its load balancers\n", name);
+    }
+    for (int i = 0; i < nops; i++)
+        op_free(&ops[i]);
+    free(ops);
+    strv_free(&bound);
+    free(msg);
+    free(name);
+    free(oldhost);
+    store_close(&s);
+    return rc;
+}
+
+static int is_mac(const char *s)
+{
+    if (strlen(s) != 17)
+        return 0;
+    for (int i = 0; i < 17; i++)
+        if (i % 3 == 2 ? s[i] != ':' : !strchr("0123456789abcdefABCDEF", s[i]))
+            return 0;
+    return 1;
+}
+
+static int cmd_bind(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    addr_t a;
+    node_t *nd;
+    int *idx = NULL, n, rc = 0, nops = 0;
+    char *err = NULL, *purpose, *name;
+    kvlist_t st;
+    strv_t devs = {0}, macs = {0};
+    op_t *ops = NULL;
+
+    if (o->args.n < 2)
+        die("usage: cnc bind NODE.net.PURPOSE [MAC|DEV] [-i]");
+    store_open(&s, cluster, o->write);
+    if (addr_parse(&s.c, o->args.v[1], &a, &err) < 0)
+        die("%s", err);
+    if (strncmp(a.path, "net.", 4) || !a.path[4] || strchr(a.path + 4, '.'))
+        die("%s: name a node's network purpose, like app[2].net.vpc", o->args.v[1]);
+    n = addr_nodes(&s.c, &a, &idx, &err);
+    if (n < 0)
+        die("%s", err);
+    if (n != 1)
+        die("%s: name one node", o->args.v[1]);
+    nd = &s.c.nodes[idx[0]];
+    purpose = xstrdup(a.path + 4);
+    name = xasprintf("%s[%d]", nd->group, nd->index);
+    addr_free(&a);
+    free(idx);
+
+    /* the NICs the agent reported: hw.nic.<dev>.mac */
+    if (node_state(&s.c, nd, &st, &err) < 0)
+        die("%s", err);
+    for (int i = 0; i < st.n; i++) {
+        const char *p = st.v[i].path;
+        size_t pl = strlen(p);
+        if (!strncmp(p, "hw.nic.", 7) && pl > 11 && !strcmp(p + pl - 4, ".mac")) {
+            strv_push(&devs, xstrndup(p + 7, pl - 11));
+            strv_push(&macs, xstrdup(st.v[i].value));
+        }
+    }
+
+    if (o->args.n < 3) {
+        /* the NICs, and which purpose each is bound to */
+        printf("%s.%s %s, net.%s:\n", s.c.name, name, nd->host, purpose);
+        if (!devs.n)
+            printf("  no NICs reported (the agent reports hw.nic.<dev>.mac once it is enrolled)\n");
+        for (int i = 0; i < devs.n; i++) {
+            sb_t b = {0};
+            for (int k = 0; k < st.n; k++) {
+                const char *p = st.v[k].path;
+                size_t pl = strlen(p);
+                if (strncmp(p, "net.", 4))
+                    continue;
+                if ((pl > 4 && !strcmp(p + pl - 4, ".mac") && !strcasecmp(st.v[k].value, macs.v[i])) ||
+                    (pl > 4 && !strcmp(p + pl - 4, ".dev") && !strcmp(st.v[k].value, devs.v[i])))
+                    sb_addf(&b, "%s%.*s", b.len ? ", " : "", (int)(pl - 4), p);
+            }
+            printf("  %-12s %s  %s\n", devs.v[i], macs.v[i], b.len ? b.s : "unbound");
+            sb_free(&b);
+        }
+        goto out;
+    }
+
+    {
+        const char *val = o->args.v[2];
+        int mac = is_mac(val), known = 0;
+        char *key, *old;
+        for (int i = 0; i < devs.n; i++)
+            if (mac ? !strcasecmp(macs.v[i], val) : !strcmp(devs.v[i], val))
+                known = 1;
+        if (devs.n && !known && !o->force)
+            die("%s reported no NIC %s (cnc bind %s.net.%s lists them; --force binds it anyway)", name, val, name,
+                purpose);
+        if (!devs.n)
+            fprintf(stderr, "cnc: %s reported no NICs yet; %s is not checked\n", name, val);
+        /* one NIC, one purpose: by its name or its MAC */
+        {
+            const char *vdev = mac ? NULL : val, *vmac = mac ? val : NULL;
+            for (int i = 0; i < devs.n; i++)
+                if (mac ? !strcasecmp(macs.v[i], val) : !strcmp(devs.v[i], val)) {
+                    vdev = devs.v[i];
+                    vmac = macs.v[i];
+                }
+            for (int k = 0; k < st.n; k++) {
+                const char *p = st.v[k].path;
+                size_t pl = strlen(p), ppl = strlen(purpose);
+                if (strncmp(p, "net.", 4) || pl < 8 || (!strncmp(p + 4, purpose, ppl) && p[4 + ppl] == '.'))
+                    continue;
+                if ((vmac && !strcmp(p + pl - 4, ".mac") && !strcasecmp(st.v[k].value, vmac)) ||
+                    (vdev && !strcmp(p + pl - 4, ".dev") && !strcmp(st.v[k].value, vdev)))
+                    die("%s is already bound to %.*s on %s", val, (int)(pl - 4), p, name);
+            }
+        }
+        key = xasprintf("%s.net.%s.%s", name, purpose, mac ? "mac" : "dev");
+        add_set(&s, key, val, 0, &ops, &nops);
+        free(key);
+        /* the other way of binding goes, so only one says which NIC */
+        key = xasprintf("net.%s.%s", purpose, mac ? "dev" : "mac");
+        old = node_stored(&s, nd, key);
+        free(key);
+        if (old) {
+            key = xasprintf("%s.net.%s.%s", name, purpose, mac ? "dev" : "mac");
+            add_rm(&s, key, 0, &ops, &nops);
+            free(key);
+            free(old);
+        }
+        if (!nops) {
+            printf("%s.net.%s is already bound to %s\n", name, purpose, val);
+        } else {
+            opts_t o2 = *o;
+            char *msg = xasprintf("bind %s.net.%s to %s", name, purpose, val);
+            if (!o->msg)
+                o2.msg = msg;
+            rc = commit(&s, &o2, "changeset", ops, nops);
+            free(msg);
+            if (o->write)
+                printf("cnc apply %s -i writes the network config for it\n", name);
+        }
+    }
+out:
+    for (int i = 0; i < nops; i++)
+        op_free(&ops[i]);
+    free(ops);
+    kvlist_free(&st);
+    strv_free(&devs);
+    strv_free(&macs);
+    free(purpose);
+    free(name);
     store_close(&s);
     return rc;
 }
@@ -1941,18 +2261,18 @@ static const char *bash_completion =
     "_cnc() {\n"
     "    local cur=${COMP_WORDS[COMP_CWORD]} cmd=\"\" i\n"
     "    for ((i = 1; i < COMP_CWORD; i++)); do\n"
-    "        case ${COMP_WORDS[i]} in -c|-m|--cluster|--message|--domain|--role|--roles|--listen|--timeout|--rolling|--canary|--pause) ((i++)) ;;\n"
+    "        case ${COMP_WORDS[i]} in -c|-m|--cluster|--message|--domain|--role|--roles|--listen|--timeout|--rolling|--canary|--pause|--with) ((i++)) ;;\n"
     "            -*) ;; *) cmd=${COMP_WORDS[i]}; break ;; esac\n"
     "    done\n"
     "    if [[ -z $cmd ]]; then\n"
-    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready log show undo fsck complete enroll revoke agents serve' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind log show undo fsck complete enroll revoke agents serve' -- \"$cur\"))\n"
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
-    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen --timeout --rolling --canary --pause --no-drain' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen --timeout --rolling --canary --pause --no-drain --with' -- \"$cur\"))\n"
     "        return ;; esac\n"
     "    case $cmd in\n"
-    "        set|rm|get|list|log|plan|apply|status|maint|ready|revoke|agents)\n"
+    "        set|rm|get|list|log|plan|apply|status|maint|ready|replace|bind|revoke|agents)\n"
     "            local IFS=$'\\n'\n"
     "            COMPREPLY=($(timeout 0.2 cnc complete \"$cur\" 2>/dev/null))\n"
     "            [[ ${#COMPREPLY[@]} -eq 1 && ${COMPREPLY[0]} == *[.[] ]] && compopt -o nospace ;;\n"
@@ -2044,6 +2364,10 @@ int main(int argc, char **argv)
             rc = cmd_maint(&o, cluster, !strcmp(cmd, "maint"));
         else if (!strcmp(cmd, "status"))
             rc = cmd_status(&o, cluster);
+        else if (!strcmp(cmd, "replace"))
+            rc = cmd_replace(&o, cluster);
+        else if (!strcmp(cmd, "bind"))
+            rc = cmd_bind(&o, cluster);
         else if (!strcmp(cmd, "enroll"))
             rc = cmd_enroll(&o, cluster);
         else if (!strcmp(cmd, "revoke"))
