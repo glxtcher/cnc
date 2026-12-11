@@ -1,6 +1,6 @@
 # cnc - one Makefile builds and tests everything
 #
-#   make            build bin/cnc
+#   make            build bin/cnc (the controller) and bin/cncd (the agent)
 #   make test       unit tests, end-to-end tests, then confctl's own tests
 #   make check      the unit and end-to-end tests with AddressSanitizer and UBSan
 #   make install    install to $(PREFIX) (default /usr/local)
@@ -14,14 +14,15 @@ LDFLAGS ?=
 CNC_CFLAGS := -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Wshadow -Wno-unused-parameter
 
 BUILD   := build
-SRC     := src/util.c src/sha256.c src/model.c src/resolve.c src/journal.c src/apply.c src/noise.c src/conn.c
-OBJ     := $(SRC:src/%.c=$(BUILD)/%.o) $(BUILD)/monocypher.o
-LIBS    := -lm -pthread
+SRC     := src/util.c src/sha256.c src/model.c src/resolve.c src/journal.c src/apply.c src/noise.c src/conn.c src/io.c \
+           src/agents.c src/serve.c
+OBJ     := $(SRC:src/%.c=$(BUILD)/%.o) $(BUILD)/monocypher.o $(BUILD)/tp.o
+LIBS    := -lm -pthread -ldl
 TESTS   := tests/unit.c
 
 .PHONY: all test unit e2e confctl-test check install clean
 
-all: bin/cnc
+all: bin/cnc bin/cncd
 
 $(BUILD)/%.o: src/%.c src/*.h | $(BUILD)
 	$(CC) $(CNC_CFLAGS) $(CFLAGS) -c -o $@ $<
@@ -33,7 +34,16 @@ $(BUILD):
 $(BUILD)/monocypher.o: vendor/monocypher/monocypher.c vendor/monocypher/monocypher.h | $(BUILD)
 	$(CC) -std=c99 $(CFLAGS) -c -o $@ $<
 
+# libtp: tasks with their own stacks, switched in signal handlers. It is built
+# without sanitizers (make check), which do not follow those switches.
+$(BUILD)/tp.o: vendor/libtp/tp.c vendor/libtp/tp.h | $(BUILD)
+	$(CC) -std=gnu11 -O2 -g -c -o $@ $<
+
 bin/cnc: $(OBJ) $(BUILD)/main.o
+	@mkdir -p bin
+	$(CC) $(CNC_CFLAGS) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+
+bin/cncd: $(OBJ) $(BUILD)/cncd.o
 	@mkdir -p bin
 	$(CC) $(CNC_CFLAGS) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 
@@ -49,8 +59,8 @@ unit: $(BUILD)/unit $(BUILD)/noise_test
 	./$(BUILD)/unit
 	./$(BUILD)/noise_test
 
-e2e: bin/cnc
-	sh tests/e2e.sh ./bin/cnc
+e2e: bin/cnc bin/cncd
+	sh tests/e2e.sh ./bin/cnc ./bin/cncd
 
 # confctl is vendored in vendor/confctl (see vendor/confctl/COMMIT) and needs python3
 confctl-test:
@@ -61,9 +71,10 @@ check:
 	$(MAKE) unit e2e CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-format-truncation" \
 	             LDFLAGS="-fsanitize=address,undefined"
 
-install: bin/cnc
+install: bin/cnc bin/cncd
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 755 bin/cnc $(DESTDIR)$(PREFIX)/bin/cnc
+	install -m 755 bin/cncd $(DESTDIR)$(PREFIX)/bin/cncd
 	install -d $(DESTDIR)$(PREFIX)/lib/cnc
 	rm -rf $(DESTDIR)$(PREFIX)/lib/cnc/confctl
 	cp -R vendor/confctl $(DESTDIR)$(PREFIX)/lib/cnc/confctl

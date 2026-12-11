@@ -1,5 +1,6 @@
 /* conn.c - the cnc wire protocol: a Noise handshake, then framed, typed messages */
 #include "conn.h"
+#include "io.h"
 #include "../vendor/monocypher/monocypher.h"
 
 #include <errno.h>
@@ -12,13 +13,16 @@
 #define MAXCHUNK (MAXPLAIN - HDR)
 #define MAXBODY (64u * 1024 * 1024) /* one message, reassembled */
 
-static int write_all(int fd, const void *buf, size_t n)
+/* a non-blocking fd waits in io_wait: suspended, in a libtp task */
+static int write_all(int fd, const void *buf, size_t n, int timeout_ms)
 {
     const uint8_t *p = buf;
     while (n) {
         ssize_t w = write(fd, p, n);
         if (w < 0) {
             if (errno == EINTR)
+                continue;
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && io_wait(fd, POLLOUT, timeout_ms) == 0)
                 continue;
             return -1;
         }
@@ -28,13 +32,15 @@ static int write_all(int fd, const void *buf, size_t n)
     return 0;
 }
 
-static int read_all(int fd, void *buf, size_t n)
+static int read_all(int fd, void *buf, size_t n, int timeout_ms)
 {
     uint8_t *p = buf;
     while (n) {
         ssize_t r = read(fd, p, n);
         if (r < 0) {
             if (errno == EINTR)
+                continue;
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && io_wait(fd, POLLIN, timeout_ms) == 0)
                 continue;
             return -1;
         }
@@ -46,24 +52,30 @@ static int read_all(int fd, void *buf, size_t n)
     return 0;
 }
 
-static int send_raw(int fd, const uint8_t *msg, size_t n)
+static int send_raw(int fd, const uint8_t *msg, size_t n, int timeout_ms)
 {
-    uint8_t l[2] = {(uint8_t)(n >> 8), (uint8_t)n};
-    if (n > NOISE_MAXMSG)
+    uint8_t *f = malloc(n + 2);
+    int rc;
+    if (!f || n > NOISE_MAXMSG) {
+        free(f);
         return -1;
-    if (write_all(fd, l, 2) < 0)
-        return -1;
-    return write_all(fd, msg, n);
+    }
+    f[0] = (uint8_t)(n >> 8);
+    f[1] = (uint8_t)n;
+    memcpy(f + 2, msg, n);
+    rc = write_all(fd, f, n + 2, timeout_ms);
+    free(f);
+    return rc;
 }
 
-static long recv_raw(int fd, uint8_t *buf)
+static long recv_raw(int fd, uint8_t *buf, int timeout_ms)
 {
     uint8_t l[2];
     size_t n;
-    if (read_all(fd, l, 2) < 0)
+    if (read_all(fd, l, 2, timeout_ms) < 0)
         return -1;
     n = (size_t)l[0] << 8 | l[1];
-    if (read_all(fd, buf, n) < 0)
+    if (read_all(fd, buf, n, timeout_ms) < 0)
         return -1;
     return (long)n;
 }
@@ -78,10 +90,10 @@ static int handshake(conn_t *c, noise_hs_t *hs)
         long n;
         if (noise_hs_my_turn(hs)) {
             n = noise_hs_write(hs, NULL, 0, buf, NOISE_MAXMSG);
-            if (n < 0 || send_raw(c->fd, buf, (size_t)n) < 0)
+            if (n < 0 || send_raw(c->fd, buf, (size_t)n, c->timeout_ms) < 0)
                 goto out;
         } else {
-            n = recv_raw(c->fd, buf);
+            n = recv_raw(c->fd, buf, c->timeout_ms);
             if (n < 0 || noise_hs_read(hs, buf, (size_t)n, payload, sizeof payload) < 0)
                 goto out;
         }
@@ -102,7 +114,7 @@ static void conn_init(conn_t *c, int fd, noise_pattern_t p)
     memset(c, 0, sizeof *c);
     c->fd = fd;
     c->pattern = p;
-    pthread_mutex_init(&c->send_lock, NULL);
+    c->timeout_ms = CONN_HANDSHAKE_MS;
 }
 
 int conn_connect(conn_t *c, int fd, noise_pattern_t p, const uint8_t s[32], const uint8_t *rs,
@@ -122,7 +134,7 @@ int conn_connect(conn_t *c, int fd, noise_pattern_t p, const uint8_t s[32], cons
     } else if (!rs) {
         return -1;
     }
-    if (write_all(fd, prelude, pl) < 0)
+    if (write_all(fd, prelude, pl, c->timeout_ms) < 0)
         return -1;
     noise_hs_init(&hs, p, 1, (const uint8_t *)CNC_PROLOGUE, strlen(CNC_PROLOGUE), s, rs, psk, NULL);
     if (handshake(c, &hs) < 0)
@@ -130,6 +142,7 @@ int conn_connect(conn_t *c, int fd, noise_pattern_t p, const uint8_t s[32], cons
     /* IK: the responder must be the key we asked for */
     if (rs && crypto_verify32(c->peer, rs) != 0)
         return -1;
+    c->timeout_ms = -1;
     return 0;
 }
 
@@ -140,13 +153,13 @@ int conn_accept_any(conn_t *c, int fd, const uint8_t s[32], psk_lookup_fn lookup
     noise_pattern_t p;
     int rc;
 
-    if (read_all(fd, prelude, 5) < 0 || memcmp(prelude, "cnc1", 4))
+    if (read_all(fd, prelude, 5, CONN_HANDSHAKE_MS) < 0 || memcmp(prelude, "cnc1", 4))
         return -1;
     if (prelude[4] == 'I') {
         p = NOISE_IK;
     } else if (prelude[4] == 'X') {
         p = NOISE_XXPSK3;
-        if (read_all(fd, prelude + 5, 8) < 0 || !lookup || lookup(prelude + 5, psk, ctx) < 0)
+        if (read_all(fd, prelude + 5, 8, CONN_HANDSHAKE_MS) < 0 || !lookup || lookup(prelude + 5, psk, ctx) < 0)
             return -1;
     } else {
         return -1;
@@ -156,6 +169,8 @@ int conn_accept_any(conn_t *c, int fd, const uint8_t s[32], psk_lookup_fn lookup
                   p == NOISE_XXPSK3 ? psk : NULL, NULL);
     rc = handshake(c, &hs);
     crypto_wipe(psk, sizeof psk);
+    if (rc == 0)
+        c->timeout_ms = -1;
     return rc;
 }
 
@@ -206,7 +221,7 @@ int conn_send(conn_t *c, uint8_t type, uint32_t stream, const uint8_t *body, siz
         free(ct);
         return -1;
     }
-    pthread_mutex_lock(&c->send_lock);
+    task_mutex_lock(&c->send_lock);
     do {
         size_t chunk = len - off > MAXCHUNK ? MAXCHUNK : len - off;
         long n;
@@ -217,13 +232,13 @@ int conn_send(conn_t *c, uint8_t type, uint32_t stream, const uint8_t *body, siz
         if (chunk)
             memcpy(plain + HDR, body + off, chunk);
         n = noise_encrypt(&c->tx, NULL, 0, plain, HDR + chunk, ct);
-        if (n < 0 || send_raw(c->fd, ct, (size_t)n) < 0) {
+        if (n < 0 || send_raw(c->fd, ct, (size_t)n, c->timeout_ms) < 0) {
             rc = -1;
             break;
         }
         off += chunk;
     } while (off < len);
-    pthread_mutex_unlock(&c->send_lock);
+    task_mutex_unlock(&c->send_lock);
     crypto_wipe(plain, MAXPLAIN);
     free(plain);
     free(ct);
@@ -239,7 +254,7 @@ int conn_recv(conn_t *c, msg_t *m)
     if (!ct || !plain)
         goto out;
     for (;;) {
-        long n = recv_raw(c->fd, ct), p;
+        long n = recv_raw(c->fd, ct, c->timeout_ms), p;
         size_t chunk;
         if (n < 0)
             goto out;
@@ -288,7 +303,6 @@ void conn_close(conn_t *c)
     c->fd = -1;
     crypto_wipe(&c->tx, sizeof c->tx);
     crypto_wipe(&c->rx, sizeof c->rx);
-    pthread_mutex_destroy(&c->send_lock);
 }
 
 void msg_free(msg_t *m)

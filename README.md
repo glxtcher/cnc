@@ -40,23 +40,25 @@ today:
 | `sysctl` | `/etc/sysctl.d/90-cnc.conf` |
 
 Other layers (`pkg`, `svc`, `fw`, ...) are listed in the plan as having no
-module yet and stay pending. `hw.*` are facts: the agent will report them; on
-simulated nodes you set them yourself (`cnc set cache[0].hw.ram 16G -i`).
-Calculations such as `{{ hw.ram / 4 }}` are worked out per node at apply time.
+module yet and stay pending. `hw.*` are facts: an enrolled agent reports them
+(see Agents); on simulated nodes you set them yourself
+(`cnc set cache[0].hw.ram 16G -i`). Calculations such as `{{ hw.ram / 4 }}`
+are worked out per node at apply time.
 
 ## Build and test
 
 One Makefile, a C11 compiler, and python3 for confctl:
 
 ```sh
-make            # bin/cnc
+make            # bin/cnc (controller) and bin/cncd (agent)
 make test       # unit tests, end-to-end tests, then confctl's own tests
 make check      # the C tests under AddressSanitizer and UndefinedBehaviorSanitizer
 make install    # to /usr/local, or PREFIX=...; confctl goes to PREFIX/lib/cnc/confctl
 ```
 
-Vendored: confctl in `vendor/confctl` and Monocypher (X25519,
-ChaCha20-Poly1305, BLAKE2b; BSD-2 or CC0) in `vendor/monocypher`.
+Vendored: confctl in `vendor/confctl`, Monocypher (X25519,
+ChaCha20-Poly1305, BLAKE2b; BSD-2 or CC0) in `vendor/monocypher`, and libtp
+(the thread pool `cnc serve` runs on) in `vendor/libtp`.
 confctl is vendored in `vendor/confctl`; `vendor/confctl/COMMIT` names the
 confctl commit it was taken from. cnc runs `$CNC_CONFCTL` if set, else the
 installed or vendored copy, else `confctl` from PATH.
@@ -98,6 +100,49 @@ expressions (`{{ hw.ram / 2 }}`) are kept for the node to work out.
 `net.<purpose>.addr` is `net.<purpose>.ipv4` without its prefix, for configs
 that want a plain host (`{{ @app[*].net.vpc.addr }}`).
 
+## Agents
+
+`cncd` runs on every node. It connects to the controller over cnc's own
+protocol (Noise over TCP, port 7531), never over SSH.
+
+```sh
+# on the controller
+cnc set prod.cnc.controller 10.0.0.1:7531 -i   # where agents reach it (else this host's name)
+cnc serve &                                     # or as a service
+cnc enroll app app-4 --role slave -i            # adds the node if it is new, prints:
+#   cncd enroll 10.0.0.1:7531 3f9a...           # a one-time token, valid 15 minutes
+
+# on app-4
+cncd enroll 10.0.0.1:7531 3f9a...               # binds this node's key to app[3]
+cncd run                                        # stays connected; reports facts
+cncd get app[master].net.vpc.addr               # any value, resolved by the controller
+source <(cncd --bash-completion)                # completion on the node, from the controller
+```
+
+The token is the secret of the enrollment handshake (`Noise_XXpsk3`), so only
+the node it was printed for can use it, once. After that the agent connects
+with its own key (`Noise_IK`), and the controller knows the node by that key
+alone. `cnc revoke app[3] -i` forgets the key; a new disk or board needs a new
+`cnc enroll` for the same host, which replaces the key.
+
+Facts the agent reports: `host`, `hw.cpus`, `hw.ram`, `hw.nic.<dev>.mac`,
+`os.id`, `os.version`, `os.kernel`, `os.arch`, `agent.version`,
+`agent.backends`, plus any `path = value` lines in `$CNCD_HOME/facts` (a rack,
+a fixed value). A reported fact wins over a stored setting with the same path,
+and `cnc get --origin` says `fact app[3]`. When facts change (more memory, a
+new NIC), the change goes into the log.
+
+```sh
+cnc agents              # per node: key, last contact and from where, number of facts
+cnc log app[3]          # enrollment, revocation and fact changes are records too
+```
+
+`cnc serve` runs one libtp task per connection on a few threads. A task
+waiting on its socket is suspended and its thread runs other tasks, so idle
+agents cost a little memory and no thread. Reads and completion run
+`cnc get` / `cnc complete` as a child process: agents see exactly what the
+command line shows.
+
 ## The store
 
 `$CNC_HOME/<cluster>/journal` (default `/var/lib/cnc`) is an append-only text
@@ -116,6 +161,8 @@ for enrolled agents, `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2b` with a one-time
 token for enrollment), then framed, typed messages with TLV bodies
 (`src/conn.h`). The Noise code passes cacophony's test vectors.
 
-Next: the agent (`cncd`, on libtp) and its Noise protocol, which also carries
-completion from any node; then maintenance (drain,
-rolling restarts, node replacement).
+The agent enrolls, reports facts, reads values and completes addresses over
+it (`cnc serve`, `cncd`).
+
+Next: apply over the protocol (the agent runs confctl on the node), then
+maintenance (drain, rolling restarts, node replacement).

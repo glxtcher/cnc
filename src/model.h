@@ -14,6 +14,8 @@ typedef struct {
     int index;
     char *host;
     strv_t roles;
+    /* facts its agent reported (hw.ram, os.id, ...); they win over stored settings */
+    strv_t fact_paths, fact_values;
 } node_t;
 
 typedef enum { LV_CLUSTER, LV_GROUP, LV_ROLE, LV_NODE } level_t;
@@ -66,6 +68,7 @@ group_t *add_group(cluster_t *c, const char *name, const strv_t *roles);
 node_t *add_node(cluster_t *c, const char *group, int index, const char *host, const strv_t *roles);
 int next_index(cluster_t *c, const char *group);
 int node_has_role(const node_t *n, const char *role);
+const char *node_fact(const node_t *n, const char *path); /* NULL if not reported */
 
 /* the stored value at exactly this level and path, or NULL */
 setting_t *find_setting(cluster_t *c, level_t lv, const char *group, const char *role, int index,

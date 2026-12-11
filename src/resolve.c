@@ -54,6 +54,11 @@ static const char *raw_node_value(cluster_t *c, const node_t *n, const char *pat
     strv_t anc;
     const char *v = NULL;
 
+    v = node_fact(n, path);
+    if (v) {
+        *origin = xasprintf("fact %s[%d]", n->group, n->index);
+        return v;
+    }
     s = find_setting(c, LV_NODE, n->group, NULL, n->index, path);
     if (s) {
         *origin = xasprintf("node %s[%d]", n->group, n->index);
@@ -360,7 +365,10 @@ int node_state(cluster_t *c, const node_t *n, kvlist_t *out, char **err)
             strv_push(&paths, xstrdup(s->path));
     }
     strv_free(&anc);
-    out->v = xcalloc((size_t)paths.n, sizeof(kv_t));
+    for (int i = 0; i < n->fact_paths.n; i++)
+        if (strv_find(&paths, n->fact_paths.v[i]) < 0)
+            strv_push(&paths, xstrdup(n->fact_paths.v[i]));
+    out->v = xcalloc((size_t)(paths.n ? paths.n : 1), sizeof(kv_t));
     for (int i = 0; i < paths.n; i++) {
         char *v, *o;
         int r = node_value(c, n, paths.v[i], &v, &o, err);

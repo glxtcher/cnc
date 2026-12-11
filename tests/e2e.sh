@@ -1,15 +1,18 @@
 #!/bin/sh
 # e2e.sh - end-to-end tests of the cnc command line against a store in a temp dir
 #
-#   sh tests/e2e.sh ./bin/cnc
+#   sh tests/e2e.sh ./bin/cnc ./bin/cncd
 
 CNC=${1:-./bin/cnc}
+CNCD=${2:-./bin/cncd}
 case $CNC in /*) ;; *) CNC=$(pwd)/$CNC ;; esac
+case $CNCD in /*) ;; *) CNCD=$(pwd)/$CNCD ;; esac
 CNC_HOME=$(mktemp -d)
 CNC_USER=tester
 export CNC_HOME CNC_USER
 unset CNC_CLUSTER
-trap 'rm -rf "$CNC_HOME"' EXIT
+server=
+trap '[ -n "$server" ] && kill $server 2>/dev/null; rm -rf "$CNC_HOME"' EXIT
 
 pass=0
 fail=0
@@ -254,6 +257,85 @@ else
     echo "e2e: python3 not found; apply tests need it for confctl" >&2
     bad "python3 missing"
 fi
+
+# ---- agents: enrollment, facts, reads and completion over the protocol ----
+
+f() { "$CNC" -c farm "$@"; }
+d() { CNCD_HOME=$CNC_HOME/agent "$CNCD" "$@"; }
+f init farm -i >/dev/null
+f group add web -i >/dev/null
+f group add db -i >/dev/null
+f set web.app.port 8080 -i >/dev/null
+f set web[0].hw.ram 8G -i >/dev/null 2>&1   # no node yet: fails, which is fine
+contains "enroll dry run" "with -i, also a one-time enrollment token" f enroll web web-1
+[ -d "$CNC_HOME/farm/keys" ] && bad "enroll dry run made keys"
+out=$(f enroll web web-1 -i 2>&1)
+case $out in *"add node web[0] web-1"*"cncd enroll "*) ok ;; *) bad "enroll"; echo "$out" >&2 ;; esac
+token=$(printf '%s\n' "$out" | awk '$1 == "cncd" && $2 == "enroll" {print $4}')
+f set web[0].hw.ram 8G -i >/dev/null
+
+f serve --listen 127.0.0.1:0 >"$CNC_HOME/serve.out" 2>"$CNC_HOME/serve.log" &
+server=$!
+port=
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    port=$(sed -n 's/.* on 127\.0\.0\.1:\([0-9]*\),.*/\1/p' "$CNC_HOME/serve.out")
+    [ -n "$port" ] && break
+    sleep 0.2
+done
+[ -n "$port" ] || bad "serve did not start: $(cat "$CNC_HOME/serve.log")"
+ctl=127.0.0.1:$port
+
+# a token with the right id and a wrong secret, a used one, an expired one
+wrong=$(printf '%s' "$token" | cut -c1-16)$(printf '%064d' 0)
+contains "wrong token refused" "enrollment refused" d enroll "$ctl" "$wrong"
+contains "enrolled" "enrolled as farm.web[0]" d enroll "$ctl" "$token"
+contains "token works once" "enrollment refused" d enroll "$ctl" "$token"
+fails "malformed token" d enroll "$ctl" abc
+expired=$(CNC_TOKEN_TTL=1 f enroll db db-1 -i | awk '$1 == "cncd" && $2 == "enroll" {print $4}')
+sleep 2
+contains "expired token refused" "enrollment refused" env CNCD_HOME="$CNC_HOME/agent2" "$CNCD" enroll "$ctl" "$expired"
+
+# facts: measured ones, and the ones written down in CNCD_HOME/facts, which win
+printf 'hw.ram = 16G\nrack = r12\n' > "$CNC_HOME/agent/facts"
+contains "facts listed locally" "rack = r12" d facts
+contains "run once" "reported web[0] facts" d run --once
+expect "fact beats a stored value" "16G" f get web[0].hw.ram
+contains "fact origin" "fact web[0]" f get web[0].hw.ram --origin
+contains "measured fact" "hw.cpus" f list web[0]
+contains "first report logged" "web[0] facts: first report" f log
+printf 'hw.ram = 32G\nrack = r12\n' > "$CNC_HOME/agent/facts"
+d run --once >/dev/null
+contains "fact change logged" "hw.ram: 16G -> 32G" f log
+out=$(f plan web 2>&1)
+case $out in *os.kernel*|*rack*) bad "facts planned as settings"; echo "$out" >&2 ;; *) ok ;; esac
+contains "agents list" "web-1" f agents
+contains "agents list key" "127.0.0.1" f agents web
+
+# reads and completion through the controller
+expect "agent reads a value" "8080" d get web[0].app.port
+expect "agent reads a fact" "32G" d get web[web-1].hw.ram
+contains "agent read of an unset value" "is not set" d get web[0].nope
+fails "agent read fails" d get web[0].nope
+contains "agent completion" "web[0]" d complete 'web['
+contains "agent completion paths" "web[0].app." d complete 'web[0].a'
+bash -n -c "$(d --bash-completion)" 2>/dev/null && ok || bad "cncd bash completion parses"
+
+# keys: one the controller never saw, a controller that is not ours, a revoked one
+mkdir -p "$CNC_HOME/stranger"
+cp "$CNC_HOME/agent/controller" "$CNC_HOME/stranger/controller"
+od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$CNC_HOME/stranger/agent.key"
+contains "unknown key rejected" "unknown agent key" env CNCD_HOME="$CNC_HOME/stranger" "$CNCD" run --once
+sed "s/^key .*/key $(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')/" "$CNC_HOME/agent/controller" > "$CNC_HOME/stranger/controller"
+od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$CNC_HOME/stranger/agent.key"
+contains "wrong controller key" "handshake with" env CNCD_HOME="$CNC_HOME/stranger" "$CNCD" run --once
+contains "revoke dry run" "web[0] revoked" f revoke web[0]
+d run --once >/dev/null || bad "dry run revoked nothing"
+f revoke web[0] -i >/dev/null
+contains "revoked key rejected" "unknown agent key" d run --once
+contains "revoke logged" "revoked: key" f log
+contains "server log" "enrolled as farm.web[0]" cat "$CNC_HOME/serve.log"
+kill $server 2>/dev/null
+server=
 
 echo "e2e: $((pass + fail)) checks, $fail failed"
 [ "$fail" -eq 0 ]
