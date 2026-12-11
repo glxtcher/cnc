@@ -3,6 +3,8 @@
 #include "apply.h"
 #include "io.h"
 #include "journal.h"
+#include "gz.h"
+#include "logparse.h"
 #include "resolve.h"
 #include "sha256.h"
 #include "util.h"
@@ -11,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../vendor/libtp/tp.h"
@@ -377,6 +380,135 @@ static void test_reactor(void)
     close(pipes[1]);
 }
 
+
+/* one line through a parser: the epoch ms, or 0 for no timestamp */
+static int64_t ts_of(const char *format, const char *tz, time_t year_ref, const char *line)
+{
+    logparser_t p;
+    char *err = NULL;
+    int64_t ms = 0;
+    if (logparser_init(&p, format, tz, &err) < 0) {
+        fprintf(stderr, "%s\n", err);
+        free(err);
+        return -1;
+    }
+    p.year_ref = year_ref;
+    if (!log_time(&p, line, strlen(line), &ms))
+        ms = 0;
+    logparser_free(&p);
+    return ms;
+}
+
+static int level_of(const char *format, const char *line)
+{
+    logparser_t p;
+    char *err = NULL;
+    int lv;
+    logparser_init(&p, format, "UTC", &err);
+    lv = log_level(&p, line, strlen(line));
+    logparser_free(&p);
+    return lv;
+}
+
+static void test_logparse(void)
+{
+    /* real lines from each service, and what they mean in UTC */
+    static const struct {
+        const char *format, *tz, *line;
+        int64_t ms;
+    } cases[] = {
+        {"auto", "UTC", "2026-12-11T03:20:27.123+01:00 with a zone", 1796955627123LL},
+        {"auto", "UTC", "2026-12-11 04:20:27,123 ERROR [main] Something failed", 1796962827123LL},
+        {"nginx-error", "UTC", "2026/12/11 04:20:27 [error] 123#123: *1 connect() failed", 1796962827000LL},
+        {"opensearch", "UTC", "[2026-12-11T04:20:27,123][WARN ][o.o.c.r.a.DiskThresholdMonitor] high disk", 1796962827123LL},
+        {"mysql", "UTC", "2026-12-11T03:20:27.123456Z 0 [ERROR] [MY-010119] [Server] Aborting", 1796959227123LL},
+        {"nginx", "UTC", "10.0.4.1 - - [11/Dec/2026:04:20:27 +0100] \"GET / HTTP/1.1\" 502 0 \"-\" \"curl\"", 1796959227000LL},
+        {"haproxy", "UTC", "Dec 11 04:20:27 lb-1 haproxy[1]: 10.0.0.1:5555 [11/Dec/2026:04:20:27.123] web web/app-1", 1796962827123LL},
+        {"redis", "UTC", "1234:M 11 Dec 2026 04:20:27.123 * Ready to accept connections", 1796962827123LL},
+        {"epoch", "UTC", "1796959227.5 seconds with a fraction", 1796959227500LL},
+        {"epoch", "UTC", "1796959227123 milliseconds", 1796959227123LL},
+        {"auto", "UTC", "    at com.shop.Cart.add(Cart.java:42)", 0},
+        {"iso", "UTC", "2026-13-11 04:20:27 no such month", 0},
+        {"iso", "+05:30", "2026-12-11 04:20:27 a fixed offset", 1796943027000LL},
+        {"iso", "Europe/Berlin", "2026-07-01 12:00:00 summer time", 1782900000000LL},
+        {"iso", "Europe/Berlin", "2026-01-01 12:00:00 winter time", 1767265200000LL},
+        {"regex:at (.*)$", "UTC", "<<11.12.2026>> started at 2026-12-11 04:20:27.123", 1796962827123LL},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        int64_t got = ts_of(cases[i].format, cases[i].tz, 0, cases[i].line);
+        runs++;
+        if (got != cases[i].ms) {
+            fails++;
+            fprintf(stderr, "%s:%d: FAIL: %s: got %lld, want %lld\n", __FILE__, __LINE__, cases[i].line,
+                    (long long)got, (long long)cases[i].ms);
+        }
+    }
+    /* syslog has no year: it comes from the file, and a December line read in January is last year's */
+    CHECK(ts_of("syslog", "UTC", 1796965200, "Dec 11 04:20:27 host cron[1]: x") == 1796962827000LL);
+    CHECK(ts_of("syslog", "UTC", 1798761605, "Dec 31 23:59:59 host cron[1]: x") == 1798761599000LL);
+    CHECK(ts_of("syslog", "UTC", 1798761605, "Jan  1 00:00:01 host cron[1]: x") == 1798761601000LL);
+
+    /* format detection from a sample */
+    {
+        const char *clf[] = {"1.2.3.4 - - [11/Dec/2026:04:20:27 +0100] \"GET / HTTP/1.1\" 200 1",
+                             "1.2.3.4 - - [11/Dec/2026:04:20:28 +0100] \"GET / HTTP/1.1\" 200 1"};
+        const char *iso[] = {"2026-12-11 04:20:27,123 INFO a", "  continued", "2026-12-11 04:20:28,000 INFO b"};
+        const char *sys[] = {"Dec 11 04:20:27 h a: x", "Dec 11 04:20:28 h a: y"};
+        const char *dmy[] = {"1:M 11 Dec 2026 04:20:27.123 * a"};
+        /* HAProxy through syslog: both match, CLF has the milliseconds */
+        const char *hap[] = {"Dec 11 04:20:27 lb haproxy[1]: 1.2.3.4:5 [11/Dec/2026:04:20:27.123] web"};
+        CHECK(logfmt_detect(clf, 2) == LF_CLF);
+        CHECK(logfmt_detect(iso, 3) == LF_ISO);
+        CHECK(logfmt_detect(sys, 2) == LF_SYSLOG);
+        CHECK(logfmt_detect(dmy, 1) == LF_DMY);
+        CHECK(logfmt_detect(hap, 1) == LF_CLF);
+    }
+
+    /* levels */
+    CHECK(level_of("auto", "2026-12-11 04:20:27 WARNING: disk almost full") == LL_WARN);
+    CHECK(level_of("auto", "2026/12/11 04:20:27 [notice] 1#1: start") == LL_NOTICE);
+    CHECK(level_of("auto", "2026-12-11 04:20:27 FATAL out of memory") == LL_CRIT);
+    CHECK(level_of("auto", "2026-12-11 04:20:27 Errors and information") == LL_NONE);
+    CHECK(level_of("nginx", "1.2.3.4 - - [11/Dec/2026:04:20:27 +0100] \"GET / HTTP/1.1\" 502 0") == LL_ERROR);
+    CHECK(level_of("nginx", "1.2.3.4 - - [11/Dec/2026:04:20:27 +0100] \"GET /x HTTP/1.1\" 404 0") == LL_WARN);
+    CHECK(level_of("nginx", "1.2.3.4 - - [11/Dec/2026:04:20:27 +0100] \"GET /error HTTP/1.1\" 200 5") == LL_INFO);
+    CHECK(log_level_parse("warning") == LL_WARN);
+    CHECK(log_level_parse("loud") == -1);
+
+    /* times typed on the command line */
+    {
+        int64_t ms;
+        char *old = getenv("TZ") ? strdup(getenv("TZ")) : NULL;
+        setenv("TZ", "UTC", 1);
+        tzset();
+        CHECK(log_when("2026-12-11 04:20", &ms) == 0 && ms == 1796962800000LL);
+        CHECK(log_when("1796959227", &ms) == 0 && ms == 1796959227000LL);
+        CHECK(log_when("2h", &ms) == 0 && ms <= (int64_t)time(NULL) * 1000 - 7200000 + 1000);
+        CHECK(log_when("soon", &ms) < 0);
+        {
+            char out[32];
+            CHECK_STR(log_fmt_time(1796962827123LL, out), "2026-12-11 04:20:27.123");
+        }
+        if (old) {
+            setenv("TZ", old, 1);
+            free(old);
+        } else {
+            unsetenv("TZ");
+        }
+        tzset();
+    }
+    {
+        char *err = NULL;
+        logparser_t p;
+        CHECK(logparser_init(&p, "nonsense", NULL, &err) < 0 && err && strstr(err, "unknown log format"));
+        free(err);
+        err = NULL;
+        CHECK(logparser_init(&p, "regex:no group", NULL, &err) < 0 && err && strstr(err, "group"));
+        free(err);
+    }
+    CHECK(crc32_update(0, "123456789", 9) == 0xCBF43926u);
+}
+
 int main(void)
 {
     test_sha256();
@@ -388,6 +520,7 @@ int main(void)
     test_calc();
     test_agents();
     test_reactor();
+    test_logparse();
     printf("unit: %d checks, %d failed\n", runs, fails);
     return fails ? 1 : 0;
 }

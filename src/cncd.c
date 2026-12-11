@@ -25,6 +25,8 @@
 #include "agents.h"
 #include "conn.h"
 #include "io.h"
+#include "gz.h"
+#include "logread.h"
 #include "sha256.h"
 #include "util.h"
 #include "../vendor/monocypher/monocypher.h"
@@ -61,6 +63,10 @@ static const char *usage_text =
     "  get ADDR             a value from the controller, like 'cnc get' there\n"
     "  complete WORD        completion candidates for an address\n"
     "  facts                the facts this node reports\n"
+    "  logs files SOURCE    a log source's files, oldest first, with each one's first timestamp\n"
+    "  logs parse SOURCE [--format F] [--tz TZ] [--since T] [--until T] [--level L] [--grep RE] [-o json]\n"
+    "                       the records cncd reads from a source: the time in milliseconds, the level, the text.\n"
+    "                       SOURCE is a path (its rotated files come with it), a pattern, or journal:UNIT\n"
     "  --bash-completion    print the bash completion script\n"
     "\n"
     "Environment: CNCD_HOME (default /var/lib/cncd).\n";
@@ -1177,12 +1183,158 @@ static int cmd_facts(void)
     return 0;
 }
 
+/* ---- reading logs on this node ---- */
+
+typedef struct {
+    int json, n;
+    const logfile_t *files;
+    int nfiles;
+} parse_out_t;
+
+static int print_record(void *ctx, const logrec_t *r)
+{
+    parse_out_t *o = ctx;
+    char when[32];
+    if (o->json) {
+        sb_t b = {0};
+        char *text = xstrndup(r->text, r->len);
+        sb_add(&b, o->n++ ? ",\n  " : "[\n  ");
+        sb_addf(&b, "{\"ms\": %lld, \"level\": ", (long long)r->ms);
+        json_str(&b, log_level_name(r->level));
+        sb_add(&b, ", \"text\": ");
+        json_str(&b, text);
+        if (r->cursor) {
+            sb_add(&b, ", \"cursor\": ");
+            json_str(&b, r->cursor);
+        } else {
+            sb_add(&b, ", \"file\": ");
+            json_str(&b, r->file >= 0 && r->file < o->nfiles ? o->files[r->file].path : NULL);
+            sb_addf(&b, ", \"offset\": %llu", (unsigned long long)r->offset);
+        }
+        sb_addf(&b, ", \"seq\": %llu}", (unsigned long long)r->seq);
+        fputs(b.s, stdout);
+        sb_free(&b);
+        free(text);
+        return 0;
+    }
+    {
+        int c = r->level >= LL_ERROR ? C_FAIL : r->level == LL_WARN ? C_WARN : C_DIM;
+        printf("%s[%s]%s %s[%s]%s %.*s\n", col(C_DIM), log_fmt_time(r->ms, when), col(C_RESET), col(c),
+               log_level_name(r->level), col(C_RESET), (int)r->len, r->text);
+    }
+    o->n++;
+    return 0;
+}
+
+static int cmd_logs(int argc, char **argv)
+{
+    const char *sub = argc > 2 ? argv[2] : "", *source = argc > 3 ? argv[3] : NULL, *color = NULL;
+    logquery_t q;
+    parse_out_t out;
+    logfmt_t fmt;
+    char *err = NULL;
+
+    memset(&q, 0, sizeof q);
+    memset(&out, 0, sizeof out);
+    if ((strcmp(sub, "files") && strcmp(sub, "parse")) || !source)
+        die("usage: cncd logs files|parse SOURCE [options] (see cncd --help)");
+    for (int i = 4; i < argc; i++) {
+        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+        if (!strncmp(a, "--color", 7)) {
+            color = a[7] == '=' ? a + 8 : "always";
+            continue;
+        }
+        if (!strcmp(a, "-o") && v) {
+            out.json = !strcmp(v, "json");
+            if (!out.json && strcmp(v, "text"))
+                die("-o %s: json or text", v);
+            i++;
+            continue;
+        }
+        if (!v)
+            die("%s needs a value", a);
+        i++;
+        if (!strcmp(a, "--format"))
+            q.format = v;
+        else if (!strcmp(a, "--tz"))
+            q.tz = v;
+        else if (!strcmp(a, "--grep"))
+            q.grep = v;
+        else if (!strcmp(a, "--level")) {
+            if ((q.min_level = log_level_parse(v)) <= 0)
+                die("--level %s: trace, debug, info, notice, warn, error or crit", v);
+        } else if (!strcmp(a, "--since") || !strcmp(a, "--until")) {
+            int64_t ms;
+            if (log_when(v, &ms) < 0)
+                die("%s %s: a time such as 2h, 30m, \"2026-12-11 04:20\" or epoch seconds", a, v);
+            if (a[2] == 's')
+                q.since = ms;
+            else
+                q.until = ms;
+        } else
+            die("unknown option %s", a);
+    }
+    color_init(out.json ? "never" : color);
+    if (!strcmp(sub, "files")) {
+        logfile_t *f;
+        int n = log_files(source, q.format, q.tz, &f, &fmt, &err);
+        if (n < 0)
+            die("%s", err);
+        if (!n) {
+            printf("%s: no files\n", source);
+            return 1;
+        }
+        printf("format %s\n", logfmt_name(fmt));
+        for (int i = 0; i < n; i++) {
+            char when[32];
+            printf("%-48s %-5s %10lld  %s\n", f[i].path, f[i].gz ? "gzip" : "plain", (long long)f[i].size,
+                   f[i].first_ms ? log_fmt_time(f[i].first_ms, when) : "(no timestamp)");
+        }
+        logfiles_free(f, n);
+        return 0;
+    }
+    {
+        /* the same list log_scan reads, to name each record's file */
+        logfile_t *f = NULL;
+        int n = strncmp(source, "journal:", 8) ? logfiles_find(source, &f, &err) : 0;
+        long got;
+        out.files = f;
+        out.nfiles = n > 0 ? n : 0;
+        got = log_scan(source, &q, print_record, &out, &fmt, &err);
+        if (got < 0)
+            die("%s", err);
+        if (out.json)
+            fputs(out.n ? "\n]\n" : "[]\n", stdout);
+        logfiles_free(f, out.nfiles);
+    }
+    return 0;
+}
+
+static int to_stdout(void *ctx, const char *p, size_t n)
+{
+    (void)ctx;
+    return fwrite(p, 1, n, stdout) != n;
+}
+
+/* the content of a gzip file, for tests */
+static int cmd_gunzip(int argc, char **argv)
+{
+    FILE *f;
+    char *err = NULL;
+    if (argc < 3 || !(f = fopen(argv[2], "rb")))
+        die("usage: cncd __gunzip FILE");
+    if (gz_read(f, to_stdout, NULL, &err) < 0)
+        die("%s", err);
+    fclose(f);
+    return 0;
+}
+
 static const char *bash_completion =
     "# bash completion for cncd: source <(cncd --bash-completion)\n"
     "_cncd() {\n"
     "    local cur=${COMP_WORDS[COMP_CWORD]}\n"
     "    if ((COMP_CWORD == 1)); then\n"
-    "        COMPREPLY=($(compgen -W 'enroll run get complete facts' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W 'enroll run get complete facts logs' -- \"$cur\"))\n"
     "        return\n"
     "    fi\n"
     "    case ${COMP_WORDS[1]} in\n"
@@ -1225,5 +1377,9 @@ int main(int argc, char **argv)
         return ask(argc, argv, MSG_COMPLETE, MSG_CANDIDATES);
     if (!strcmp(cmd, "facts"))
         return cmd_facts();
+    if (!strcmp(cmd, "logs"))
+        return cmd_logs(argc, argv);
+    if (!strcmp(cmd, "__gunzip"))
+        return cmd_gunzip(argc, argv);
     die("unknown command '%s' (see cncd --help)", cmd);
 }

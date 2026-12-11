@@ -275,6 +275,51 @@ reload puts the node's file back. `adopt` keeps the hand edit, because
 confctl only changes what cnc sets. A value that cnc also sets is still cnc's:
 change that with `cnc set`.
 
+## Log sources
+
+Each node's logs are named in the configuration, so cncd only ever reads what
+a setting declares. The layers a node has bring their usual sources:
+nginx-access and nginx-error, haproxy, mysql, redis, opensearch, and journal
+sources for varnish, php-fpm, sshd and docker. A setting adds a source or
+changes any field of one:
+
+```
+prod.app.logs.source[shop].path = /srv/shop/log/app-*.log
+prod.app.logs.source[shop].format = iso
+prod.app.logs.source[shop].tz = Europe/Berlin
+prod.app.logs.source[shop].redact = card=[0-9]+
+prod.db.logs.source[mysql].journal = mysql
+prod.app.logs.source[nginx-error].off = yes
+```
+
+```sh
+cnc analyse sources app          # each node's sources, set or from a layer; -o json
+```
+
+On a node, `cncd logs` shows how a source is read:
+
+```sh
+cncd logs files /var/log/nginx/access.log     # the rotated files, oldest first, and the format found
+cncd logs parse /var/log/nginx/access.log --since 2h --level warn
+cncd logs parse journal:mysql --grep deadlock -o json
+```
+
+- **Rotation order.** A path names the live file. Its siblings come first, oldest first: `access.log.3.gz`, `access.log.2.gz`, `access.log.1`, then logrotate's `dateext` names (`app.log-20261210.gz`) by date. A pattern (`app-*.log`) is ordered by mtime. Gzip files are known by their content and read as a stream, with a built-in inflate that checks each member's CRC.
+- **Timestamps.** Every record gets UTC epoch milliseconds. The formats are found from the first 200 lines, or named with `format`:
+
+  | Format | Example |
+  |--------|---------|
+  | `iso` | `2026-12-11T03:20:27.123+01:00`, `2026-12-11 04:20:27,123`, `2026/12/11 04:20:27`, `[2026-12-11T04:20:27,123]` |
+  | `syslog` | `Dec 11 04:20:27` (the year from the file's mtime; a December line in a January file is last year's) |
+  | `clf` | `[11/Dec/2026:04:20:27 +0100]`, HAProxy's `[11/Dec/2026:04:20:27.123]` |
+  | `dmy` | `11 Dec 2026 04:20:27.123` (Redis) |
+  | `epoch` | `1796959227.5` or `1796959227123` at the start of a line |
+  | `regex:PATTERN` | the first group holds a timestamp in any of the above |
+
+  Aliases: `nginx` and `apache` (clf, with the level from the status code), `haproxy`, `mysql`, `opensearch`, `redis`, `nginx-error`. A time written without a zone takes `tz`, or the node's zone.
+- **Records.** A line without a timestamp, such as a stack trace, belongs to the record before it (up to 64 KiB). The level comes from the line (`ERROR`, `[warn]`, `WARNING:`), from the status code of an access log, or from the journal's priority. Each record carries its file, its byte offset and its sequence number in the source, which later make pulls resumable.
+- **journald.** `journal:UNIT` reads the journal through libsystemd, loaded at run time: nodes without it still run cncd and only lose journal sources.
+
 ## Output
 
 `cnc log` prints one line per change, newest first, in local time, and always

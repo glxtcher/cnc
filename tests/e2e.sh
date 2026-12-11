@@ -259,6 +259,62 @@ PYEOF
     [ -d "$CNC_HOME/bad/prod" ] && bad "a bad backup was restored" || ok
 fi
 
+# ---- log sources: what cncd reads on a node ----
+
+lg=$CNC_HOME/logs
+mkdir -p "$lg/rot" "$lg/dated" "$lg/glob"
+printf '10.0.4.1 - - [11/Dec/2026:02:00:01 +0100] "GET / HTTP/1.1" 200 612 "-" "curl"\n10.0.4.1 - - [11/Dec/2026:02:00:02 +0100] "GET /x HTTP/1.1" 404 0 "-" "curl"\n' | gzip > "$lg/rot/access.log.2.gz"
+printf '10.0.4.1 - - [11/Dec/2026:03:00:01 +0100] "GET /cart HTTP/1.1" 502 0 "-" "curl"\n' > "$lg/rot/access.log.1"
+printf '10.0.4.1 - - [11/Dec/2026:04:00:01 +0100] "GET / HTTP/1.1" 200 612 "-" "curl"\n10.0.4.1 - - [11/Dec/2026:04:00:01 +0100] "POST /api HTTP/1.1" 201 12 "-" "curl"\n' > "$lg/rot/access.log"
+printf 'not a log\n' > "$lg/rot/access.log.bak"
+expect "rotation order" "$lg/rot/access.log.2.gz gzip
+$lg/rot/access.log.1 plain
+$lg/rot/access.log plain" sh -c "\"$CNCD\" logs files '$lg/rot/access.log' | awk 'NR > 1 {print \$1, \$2}'"
+contains "format found" "format clf" "$CNCD" logs files "$lg/rot/access.log"
+expect "records across rotated and gzip files, in order" "02:00:01 02:00:02 03:00:01 04:00:01 04:00:01" sh -c "TZ=Europe/Berlin \"$CNCD\" logs parse '$lg/rot/access.log' | cut -c13-20 | tr '\n' ' ' | sed 's/ \$//'"
+expect "access log levels from the status" "- warn error - -" sh -c "\"$CNCD\" logs parse '$lg/rot/access.log' | awk '{print \$3}' | tr -d '[]' | sed 's/^info\$/-/' | tr '\n' ' ' | sed 's/ \$//'"
+expect "level filter" "1" sh -c "\"$CNCD\" logs parse '$lg/rot/access.log' --level error | wc -l | tr -d ' '"
+expect "since skips older files" "2" sh -c "\"$CNCD\" logs parse '$lg/rot/access.log' --since 1796958000 | wc -l | tr -d ' '"
+expect "until" "3" sh -c "\"$CNCD\" logs parse '$lg/rot/access.log' --until 1796954401 | wc -l | tr -d ' '"
+expect "grep" "1" sh -c "\"$CNCD\" logs parse '$lg/rot/access.log' --grep 'POST /api' | wc -l | tr -d ' '"
+fails "bad level" "$CNCD" logs parse "$lg/rot/access.log" --level loud
+fails "bad time" "$CNCD" logs parse "$lg/rot/access.log" --since soon
+if command -v python3 >/dev/null 2>&1; then
+    jexpect "json records: epoch ms, file, offset, seq" "1796950801000 access.log.2.gz 0 0 1796950802000 78 1" "d[0]['ms'], d[0]['file'].split('/')[-1], d[0]['offset'], d[0]['seq'], d[1]['ms'], d[1]['offset'], d[1]['seq']" "$CNCD" logs parse "$lg/rot/access.log" -o json
+fi
+printf '2026-12-11 04:20:27,123 ERROR [main] Something failed\njava.lang.IllegalStateException: boom\n\tat com.shop.Cart.add(Cart.java:42)\n2026-12-11 04:20:28,001 INFO  [main] recovered\n' > "$lg/app.log"
+expect "multi-line record" "2" sh -c "\"$CNCD\" logs parse '$lg/app.log' | grep -c '^\['"
+contains "stack trace kept with its record" "boom" sh -c "\"$CNCD\" logs parse '$lg/app.log' --level error"
+expect "zone for times without one" "[2026-12-11 03:20:27.123]" sh -c "TZ=UTC \"$CNCD\" logs parse '$lg/app.log' --tz Europe/Berlin | head -1 | cut -c1-25"
+for d in 20261209 20261210; do printf '2026-12-%s 10:00:00 day %s\n' "${d#202612}" "$d" | gzip > "$lg/dated/app.log-$d.gz"; done
+printf '2026-12-11 10:00:00 today\n' > "$lg/dated/app.log"
+expect "dateext order" "day 20261209|day 20261210|today" sh -c "\"$CNCD\" logs parse '$lg/dated/app.log' | sed 's/.* 10:00:00 //' | paste -sd'|'"
+printf '2026-12-11 01:00:00 b\n' > "$lg/glob/app-b.log"; touch -d '2026-12-11 01:00' "$lg/glob/app-b.log"
+printf '2026-12-11 02:00:00 a\n' > "$lg/glob/app-a.log"; touch -d '2026-12-11 02:00' "$lg/glob/app-a.log"
+expect "a pattern is ordered by age" "b|a" sh -c "\"$CNCD\" logs parse '$lg/glob/app-*.log' | sed 's/.* //' | paste -sd'|'"
+seq 1 300000 | sed 's/^/2026-12-11 04:20:27 line /' > "$lg/big.log"
+gzip -c "$lg/big.log" > "$lg/big.log.gz"
+"$CNCD" __gunzip "$lg/big.log.gz" | cmp -s - "$lg/big.log" && ok || bad "gzip: same as the original"
+cat "$lg/big.log.gz" "$lg/rot/access.log.2.gz" > "$lg/two.gz"
+expect "gzip with two members" "300002" sh -c "\"$CNCD\" __gunzip '$lg/two.gz' | wc -l | tr -d ' '"
+head -c 2000 "$lg/big.log.gz" > "$lg/cut.gz"
+contains "a gzip file cut short" "cut short" "$CNCD" __gunzip "$lg/cut.gz"
+expect "records from a big gzip file" "300000" sh -c "\"$CNCD\" logs parse '$lg/big.log.gz' | wc -l | tr -d ' '"
+contains "journal without libsystemd" "need libsystemd.so.0" env CNCD_LIBSYSTEMD=/nonexistent "$CNCD" logs parse journal:ssh.service
+contains "no files" "no files" "$CNCD" logs files "$lg/none.log"
+
+# each node's sources, on the controller: its settings, and what its layers bring
+contains "sources from a layer" "nginx-access     /var/log/nginx/access.log" c analyse sources app[1]
+c set 'app.logs.source[shop].path' '/srv/shop/log/app-*.log' -i >/dev/null
+c set 'app.logs.source[nginx-access].off' yes -i >/dev/null
+out=$(c analyse sources app[1])
+case $out in *"shop             /srv/shop/log/app-*.log"*) ok ;; *) bad "a set source"; echo "$out" >&2 ;; esac
+case $out in *nginx-access*) bad "a source turned off" ;; *) ok ;; esac
+c set 'db.logs.source[mysql].journal' mysql -i >/dev/null 2>&1 || c set 'cache.logs.source[varnishlog].journal' varnishncsa -i >/dev/null
+contains "journal source" "journal:" c analyse sources
+c rm 'app.logs.source[shop].path' -i >/dev/null
+c rm 'app.logs.source[nginx-access].off' -i >/dev/null
+
 # ---- completion ----
 
 expect "complete selector" "cache[0]

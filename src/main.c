@@ -8,6 +8,7 @@
 #include "serve.h"
 #include "snapshot.h"
 #include "backup.h"
+#include "logsrc.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -59,6 +60,8 @@ static const char *usage_text =
     "  show ID                            one record as stored\n"
     "  undo ID [ADDR]                     a new change that takes back record ID (or part of it)\n"
     "  fsck                               check the journal's hash chain, and each snapshot against it\n"
+    "  analyse sources [NODES]            each node's log sources: logs.source[NAME] settings and\n"
+    "                                     the ones its layers bring (nginx, haproxy, mysql, ...)\n"
     "  backup FILE|-                      the cluster's store in one file: journal, snapshot,\n"
     "                                     controller keys, agents, node states, file versions\n"
     "  restore FILE|- [-i]                check a backup and put it in place; an existing store\n"
@@ -2844,6 +2847,62 @@ static int cmd_drift(const opts_t *o, const char *cluster)
     }
 }
 
+/* ---- log analysis ---- */
+
+/* the log sources each node has: its logs.source settings and what its layers bring */
+static int analyse_sources(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    int *idx = NULL, n;
+    opts_t o2 = *o;
+    sb_t js = {0};
+
+    /* "analyse sources NODES": the nodes are the third word */
+    o2.args.v = o->args.v + 1;
+    o2.args.n = o->args.n - 1;
+    store_open(&s, cluster, 0);
+    n = pick_nodes(&s, &o2, &idx);
+    for (int i = 0; i < n; i++) {
+        node_t *nd = &s.c.nodes[idx[i]];
+        kvlist_t st;
+        logsrc_t *src;
+        char *err = NULL, *name = xasprintf("%s.%s[%d]", s.c.name, nd->group, nd->index);
+        int ns;
+        if (node_state(&s.c, nd, &st, &err) < 0)
+            die("%s", err);
+        ns = logsrc_list(&st, &src);
+        if (!o->json)
+            printf("%s%s%s %s%s\n", col(C_ADDR), name, col(C_RESET), nd->host, ns ? "" : ": no log sources");
+        for (int k = 0; k < ns; k++) {
+            char *target = logsrc_target(&src[k]);
+            if (o->json)
+                json_obj(&js, 9, "node", name, "host", nd->host, "source", src[k].name, "read", target, "format",
+                         src[k].format ? src[k].format : "auto", "service", src[k].service, "tz", src[k].tz,
+                         "redact", src[k].redact, "from_layer", src[k].from_layer ? "\001true" : "\001false");
+            else
+                printf("  %-16s %-40s %-10s %s%s%s\n", src[k].name, target, src[k].format ? src[k].format : "auto",
+                       col(C_DIM), src[k].from_layer ? "from its layer" : "set", col(C_RESET));
+            free(target);
+        }
+        logsrc_free(src, ns);
+        kvlist_free(&st);
+        free(name);
+    }
+    if (o->json)
+        json_end(&js);
+    free(idx);
+    store_close(&s);
+    return 0;
+}
+
+static int cmd_analyse(const opts_t *o, const char *cluster)
+{
+    const char *sub = o->args.n >= 2 ? o->args.v[1] : "";
+    if (!strcmp(sub, "sources"))
+        return analyse_sources(o, cluster);
+    die("usage: cnc analyse sources [NODES] (pulling and reading logs come next)");
+}
+
 /* ---- backup and restore ---- */
 
 static int cmd_backup(const opts_t *o, const char *cluster)
@@ -3245,7 +3304,7 @@ static const char *bash_completion =
     "            -*) ;; *) cmd=${COMP_WORDS[i]}; break ;; esac\n"
     "    done\n"
     "    if [[ -z $cmd ]]; then\n"
-    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind versions diff drift log logs show undo fsck backup restore complete enroll revoke agents serve' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind versions diff drift log logs show undo fsck backup restore analyse complete enroll revoke agents serve' -- \"$cur\"))\n"
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
@@ -3337,6 +3396,8 @@ int main(int argc, char **argv)
             rc = cmd_undo(&o, cluster);
         else if (!strcmp(cmd, "fsck"))
             rc = cmd_fsck(&o, cluster);
+        else if (!strcmp(cmd, "analyse") || !strcmp(cmd, "analyze"))
+            rc = cmd_analyse(&o, cluster);
         else if (!strcmp(cmd, "backup"))
             rc = cmd_backup(&o, cluster);
         else if (!strcmp(cmd, "complete"))
