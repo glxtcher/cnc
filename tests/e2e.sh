@@ -423,6 +423,25 @@ d run --once >/dev/null || bad "dry run revoked nothing"
 f revoke web[0] -i >/dev/null
 contains "revoked key rejected" "unknown agent key" d run --once
 contains "revoke logged" "revoked: key" f log
+
+# the event log: apart from the change log
+contains "logs" "enrolled as farm.web[0]" f logs
+contains "logs format" "] [127.0.0.1:" f logs
+out=$(f logs --failed)
+case $out in *"handshake failed"*"unknown agent key"*"failed, by peer:"*"127.0.0.1 "*) ok ;; *) bad "logs --failed"; echo "$out" >&2 ;; esac
+case $out in *"enrolled as"*) bad "logs --failed shows the rest" ;; *) ok ;; esac
+contains "logs by node" "web[0] connected" f logs web[0]
+case $(f logs web[0]) in *"db[0]"*) bad "logs by node shows others" ;; *) ok ;; esac
+contains "logs by host" "web[0] connected" f logs web-1
+case $(f log) in *"handshake failed"*) bad "events in the change log" ;; *) ok ;; esac
+printf '2026-01-01T00:00:00Z\t10.9.9.9:1\tfail\thandshake failed (old)\n' > "$CNC_HOME/farm/events.1"
+expect "logs reads the moved file first" "handshake failed (old)" sh -c "\"$CNC\" -c farm logs 10.9.9.9 | sed 's/.*\] //'"
+expect "logs since" "" f logs 10.9.9.9 --since 1h
+timeout 3 "$CNC" -c farm logs -f > "$CNC_HOME/follow.out" 2>&1 &
+sleep 0.5
+d run --once >/dev/null 2>&1
+sleep 1
+contains "logs -f" "unknown agent key" cat "$CNC_HOME/follow.out"
 contains "server log" "enrolled as farm.web[0]" cat "$CNC_HOME/serve.log"
 contains "server log format" "] [127.0.0.1:" cat "$CNC_HOME/serve.log"
 contains "handshake failure logged" "handshake failed" cat "$CNC_HOME/serve.log"
