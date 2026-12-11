@@ -11,7 +11,9 @@
  * controller read; when a reload fails, the old files go back.
  *
  * Environment: CNCD_ROOT puts the node's /etc under another directory (tests),
- * CNCD_SYSTEMCTL is the systemctl to run (default "systemctl"), CNCD_HAPROXY_SOCK
+ * CNCD_SYSTEMCTL is the systemctl to run (default "systemctl"), CNCD_PKG a package
+ * command taking "install NAME [VERSION]" / "remove NAME" (default: apt-get, dnf or
+ * apk), CNCD_NFT the nft to run (default "nft"), CNCD_HAPROXY_SOCK
  * is HAProxy's runtime socket for maintenance steps (default /run/haproxy/admin.sock).
  *
  * Files in CNCD_HOME (default /var/lib/cncd):
@@ -437,20 +439,15 @@ static void handle_fetch(conn_t *c, msg_t *m)
 }
 
 /* runs CNCD_SYSTEMCTL with two arguments; output in *out */
-static int systemctl(const char *a1, const char *a2, const char *a3, char **out)
+/* runs argv (consumed), output and errors in *out; the exit status, -1 if it did not run */
+static int run_argv(strv_t argv, char **out)
 {
-    const char *e = getenv("CNCD_SYSTEMCTL");
-    strv_t argv = strv_split(e && *e ? e : "systemctl", ' ');
     int p[2], st = 0;
     pid_t pid;
     sb_t b = {0};
     char buf[1024];
     ssize_t n;
 
-    strv_push(&argv, xstrdup(a1));
-    strv_push(&argv, xstrdup(a2));
-    if (a3)
-        strv_push(&argv, xstrdup(a3));
     strv_push(&argv, NULL);
     if (pipe(p) < 0) {
         strv_free(&argv);
@@ -481,10 +478,81 @@ static int systemctl(const char *a1, const char *a2, const char *a3, char **out)
     return pid > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
+static int systemctl(const char *a1, const char *a2, const char *a3, char **out)
+{
+    const char *e = getenv("CNCD_SYSTEMCTL");
+    strv_t argv = strv_split(e && *e ? e : "systemctl", ' ');
+    strv_push(&argv, xstrdup(a1));
+    strv_push(&argv, xstrdup(a2));
+    if (a3)
+        strv_push(&argv, xstrdup(a3));
+    return run_argv(argv, out);
+}
+
+static int exists_in_path(const char *prog)
+{
+    const char *path = getenv("PATH");
+    strv_t dirs = strv_split(path ? path : "/usr/sbin:/usr/bin:/sbin:/bin", ':');
+    int found = 0;
+    for (int i = 0; i < dirs.n && !found; i++) {
+        char *p = xasprintf("%s/%s", dirs.v[i], prog);
+        found = access(p, X_OK) == 0;
+        free(p);
+    }
+    strv_free(&dirs);
+    return found;
+}
+
+/* "pkg install NAME [VERSION]" / "pkg remove NAME": CNCD_PKG gets these words as they are;
+ * otherwise apt-get, dnf or apk, whichever the node has */
+static int pkg_run(const char *verb, const char *name, const char *version, char **out)
+{
+    const char *e = getenv("CNCD_PKG");
+    strv_t argv = {0};
+    int install = !strcmp(verb, "install");
+    if (e && *e) {
+        argv = strv_split(e, ' ');
+        strv_push(&argv, xstrdup(verb));
+        strv_push(&argv, xstrdup(name));
+        if (version)
+            strv_push(&argv, xstrdup(version));
+    } else if (exists_in_path("apt-get")) {
+        setenv("DEBIAN_FRONTEND", "noninteractive", 1);
+        argv = strv_split(install ? "apt-get install -y -o Dpkg::Options::=--force-confold" : "apt-get remove -y", ' ');
+        strv_push(&argv, version ? xasprintf("%s=%s", name, version) : xstrdup(name));
+    } else if (exists_in_path("dnf")) {
+        argv = strv_split(install ? "dnf install -y" : "dnf remove -y", ' ');
+        strv_push(&argv, version ? xasprintf("%s-%s", name, version) : xstrdup(name));
+    } else if (exists_in_path("apk")) {
+        argv = strv_split(install ? "apk add" : "apk del", ' ');
+        strv_push(&argv, version && install ? xasprintf("%s=%s", name, version) : xstrdup(name));
+    } else {
+        *out = xstrdup("no package manager found (apt-get, dnf or apk; or set CNCD_PKG)");
+        return -1;
+    }
+    return run_argv(argv, out);
+}
+
 static int action_ok(const char *a)
 {
     const char *u;
-    if (!strncmp(a, "reload ", 7) || !strncmp(a, "restart ", 8))
+    if (!strncmp(a, "nft /etc/", 9))
+        return path_ok(a + 4, 0);
+    if (!strncmp(a, "pkg install ", 12) || !strncmp(a, "pkg remove ", 11)) {
+        strv_t w = strv_split(a, ' ');
+        int ok = w.n == (strcmp(w.v[1], "install") ? 3 : w.n) && (w.n == 3 || w.n == 4);
+        for (int i = 2; ok && i < w.n; i++)
+            for (const char *c = w.v[i]; *c; c++)
+                if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
+                      strchr("@._+:~-", *c)))
+                    ok = 0;
+        strv_free(&w);
+        return ok;
+    }
+    if (!strncmp(a, "svc enable ", 11) || !strncmp(a, "svc disable ", 12) || !strncmp(a, "svc start ", 10) ||
+        !strncmp(a, "svc stop ", 9))
+        u = strchr(a + 4, ' ') + 1;
+    else if (!strncmp(a, "reload ", 7) || !strncmp(a, "restart ", 8))
         u = strchr(a, ' ') + 1;
     else if (!strncmp(a, "hostname ", 9))
         u = a + 9;
@@ -632,7 +700,34 @@ static void handle_apply(conn_t *c, msg_t *m)
         if (!a)
             break;
         unit = strchr(a, ' ') + 1;
-        if (!strncmp(a, "hostname ", 9)) {
+        if (!strncmp(a, "pkg ", 4) || !strncmp(a, "svc ", 4) || !strncmp(a, "nft ", 4)) {
+            strv_t w = strv_split(a, ' ');
+            int r;
+            if (!strcmp(w.v[0], "pkg"))
+                r = pkg_run(w.v[1], w.v[2], w.n > 3 ? w.v[3] : NULL, &out);
+            else if (!strcmp(w.v[0], "svc"))
+                r = systemctl(w.v[1], w.v[2], NULL, &out);
+            else {
+                const char *e = getenv("CNCD_NFT");
+                strv_t argv = strv_split(e && *e ? e : "nft", ' ');
+                strv_push(&argv, xstrdup("-f"));
+                strv_push(&argv, xasprintf("%s%s", node_root(), w.v[1]));
+                r = run_argv(argv, &out);
+            }
+            if (r != 0) {
+                size_t ol = strlen(out);
+                while (ol && out[ol - 1] == '\n')
+                    out[--ol] = 0;
+                for (char *q = out; *q; q++)
+                    if (*q == '\n')
+                        *q = ' ';
+                sb_addf(&detail, "%s failed: %s; the files were put back", a, out);
+                ok = 0;
+            } else {
+                sb_addf(&detail, "%s\n", a);
+            }
+            strv_free(&w);
+        } else if (!strncmp(a, "hostname ", 9)) {
             if (!*node_root() && sethostname(unit, strlen(unit)) < 0)
                 sb_addf(&detail, "hostname %s: %s (it applies at the next boot)\n", unit, strerror(errno));
             else

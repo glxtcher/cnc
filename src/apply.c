@@ -452,6 +452,7 @@ static const char *fetch_globs(const char *layer)
         {"hostname", "/etc/hostname"},
         {"net", "/etc/systemd/network/10-cnc-*.network"},
         {"sysctl", "/etc/sysctl.d/90-cnc.conf"},
+        {"fw", "/etc/nftables.d/cnc.nft"},
         {NULL, NULL},
     };
     for (int i = 0; t[i].layer; i++)
@@ -882,6 +883,208 @@ static char *sysctl_file(const kvlist_t *want)
     return sb_take(&f);
 }
 
+/* ---- packages, services, firewall ----
+ *
+ *   pkg[nginx].version = 1.26        install that version; "latest" or "absent"
+ *   svc[nginx].enabled = yes|no      systemctl enable/disable
+ *   svc[nginx].state = running|stopped
+ *   fw.policy = drop|accept          for what no rule allows (default accept)
+ *   fw.allow[https] = 443/tcp        PORT[-PORT]/tcp|udp [from CIDR[,CIDR]]
+ *   fw.deny[smtp] = 25/tcp
+ *
+ * pkg and svc are actions for the agent ("pkg install nginx 1.26",
+ * "svc start nginx"); fw is a file, /etc/nftables.d/cnc.nft, that the agent
+ * loads with nft -f. On a simulated node the actions are listed in
+ * <root>/.cnc-actions.
+ */
+static int name_ok(const char *s)
+{
+    if (!*s)
+        return 0;
+    for (; *s; s++)
+        if (!isalnum((unsigned char)*s) && !strchr("@._+:~-", *s))
+            return 0;
+    return 1;
+}
+
+/* the name in "pkg[NAME].field" */
+static char *bracket_name(const char *path, const char *prefix, const char *field)
+{
+    size_t pl = strlen(prefix), l = strlen(path), fl = strlen(field);
+    if (strncmp(path, prefix, pl) || path[pl] != '[' || l < pl + fl + 3 || strcmp(path + l - fl, field) ||
+        path[l - fl - 1] != ']')
+        return NULL;
+    return xstrndup(path + pl + 1, l - fl - pl - 2);
+}
+
+static int pkg_actions(const kvlist_t *have, const kvlist_t *want, strv_t *acts, char **err)
+{
+    for (int i = 0; i < want->n; i++) {
+        char *name = bracket_name(want->v[i].path, "pkg", ".version");
+        const kv_t *old;
+        const char *v = want->v[i].value;
+        if (!name)
+            continue;
+        old = kv_get(have, want->v[i].path);
+        if (old && !strcmp(old->value, v)) {
+            free(name);
+            continue;
+        }
+        if (!name_ok(name) || (strcmp(v, "latest") && strcmp(v, "absent") && !name_ok(v))) {
+            *err = xasprintf("pkg[%s].version = %s: a package name and version, \"latest\" or \"absent\"", name, v);
+            free(name);
+            return -1;
+        }
+        if (!strcmp(v, "absent"))
+            strv_push(acts, xasprintf("pkg remove %s", name));
+        else if (!strcmp(v, "latest"))
+            strv_push(acts, xasprintf("pkg install %s", name));
+        else
+            strv_push(acts, xasprintf("pkg install %s %s", name, v));
+        free(name);
+    }
+    return 0;
+}
+
+static int svc_actions(const kvlist_t *have, const kvlist_t *want, strv_t *acts, char **err)
+{
+    for (int i = 0; i < want->n; i++) {
+        const char *p = want->v[i].path, *v = want->v[i].value;
+        char *unit = bracket_name(p, "svc", ".enabled");
+        int en = unit != NULL;
+        const kv_t *old;
+        if (!unit)
+            unit = bracket_name(p, "svc", ".state");
+        if (!unit)
+            continue;
+        old = kv_get(have, p);
+        if (old && !strcmp(old->value, v)) {
+            free(unit);
+            continue;
+        }
+        if (!name_ok(unit)) {
+            *err = xasprintf("svc[%s]: not a unit name", unit);
+            free(unit);
+            return -1;
+        }
+        if (en && (!strcmp(v, "yes") || !strcmp(v, "no")))
+            strv_push(acts, xasprintf("svc %s %s", !strcmp(v, "yes") ? "enable" : "disable", unit));
+        else if (!en && (!strcmp(v, "running") || !strcmp(v, "stopped")))
+            strv_push(acts, xasprintf("svc %s %s", !strcmp(v, "running") ? "start" : "stop", unit));
+        else {
+            *err = xasprintf("svc[%s].%s = %s: %s", unit, en ? "enabled" : "state", v,
+                             en ? "yes or no" : "running or stopped");
+            free(unit);
+            return -1;
+        }
+        free(unit);
+    }
+    return 0;
+}
+
+/* "443/tcp", "8000-8100/udp from 10.0.0.0/16,192.168.1.0/24" as an nft rule */
+static int fw_rule(const char *name, const char *spec, const char *verdict, sb_t *out, char **err)
+{
+    char ports[64] = "", proto[8] = "", from[512] = "";
+    int n = sscanf(spec, "%63[0-9-]/%7[a-z] from %511s", ports, proto, from);
+    if (n < 2 || (strcmp(proto, "tcp") && strcmp(proto, "udp")) || !*ports || ports[0] == '-') {
+        *err = xasprintf("fw rule %s = %s: PORT[-PORT]/tcp|udp [from CIDR[,CIDR]]", name, spec);
+        return -1;
+    }
+    if (n == 3) {
+        strv_t c4 = {0}, c6 = {0}, all = strv_split(from, ',');
+        for (int i = 0; i < all.n; i++) {
+            if (strspn(all.v[i], "0123456789abcdefABCDEF.:/") != strlen(all.v[i])) {
+                *err = xasprintf("fw rule %s: %s is not an address or CIDR", name, all.v[i]);
+                strv_free(&all);
+                strv_free(&c4);
+                strv_free(&c6);
+                return -1;
+            }
+            strv_push(strchr(all.v[i], ':') ? &c6 : &c4, xstrdup(all.v[i]));
+        }
+        if (c4.n) {
+            char *j = strv_join(&c4, ", ");
+            sb_addf(out, "        ip saddr { %s } %s dport %s %s comment \"%s\"\n", j, proto, ports, verdict, name);
+            free(j);
+        }
+        if (c6.n) {
+            char *j = strv_join(&c6, ", ");
+            sb_addf(out, "        ip6 saddr { %s } %s dport %s %s comment \"%s\"\n", j, proto, ports, verdict, name);
+            free(j);
+        }
+        strv_free(&all);
+        strv_free(&c4);
+        strv_free(&c6);
+    } else {
+        sb_addf(out, "        %s dport %s %s comment \"%s\"\n", proto, ports, verdict, name);
+    }
+    return 0;
+}
+
+static char *fw_file(const kvlist_t *want, char **err)
+{
+    sb_t f = {0}, deny = {0}, allow = {0};
+    const kv_t *pol = kv_get(want, "fw.policy");
+    const char *policy = pol ? pol->value : "accept";
+    if (strcmp(policy, "accept") && strcmp(policy, "drop")) {
+        *err = xasprintf("fw.policy = %s: accept or drop", policy);
+        return NULL;
+    }
+    for (int i = 0; i < want->n; i++) {
+        char *name = bracket_name(want->v[i].path, "fw.allow", "");
+        int is_deny = 0;
+        if (!name) {
+            name = bracket_name(want->v[i].path, "fw.deny", "");
+            is_deny = name != NULL;
+        }
+        if (!name)
+            continue;
+        if (!name_ok(name) || fw_rule(name, want->v[i].value, is_deny ? "drop" : "accept", is_deny ? &deny : &allow,
+                                      err) < 0) {
+            if (!*err)
+                *err = xasprintf("fw: %s is not a rule name", name);
+            free(name);
+            sb_free(&deny);
+            sb_free(&allow);
+            return NULL;
+        }
+        free(name);
+    }
+    sb_add(&f, "# written by cnc; change it with cnc\n"
+               "table inet cnc\n"
+               "delete table inet cnc\n");
+    sb_addf(&f, "table inet cnc {\n"
+                "    chain input {\n"
+                "        type filter hook input priority 0; policy %s;\n"
+                "        ct state established,related accept\n"
+                "        iif lo accept\n",
+            policy);
+    if (deny.len)
+        sb_add(&f, deny.s); /* denies first: they win */
+    if (allow.len)
+        sb_add(&f, allow.s);
+    sb_add(&f, "    }\n}\n");
+    sb_free(&deny);
+    sb_free(&allow);
+    return sb_take(&f);
+}
+
+/* on a simulated node, the actions go to a list */
+static void sim_actions(const char *root, const strv_t *acts)
+{
+    char *p = xasprintf("%s/.cnc-actions", root);
+    FILE *f;
+    mkdirs(root, &(char *){NULL});
+    f = fopen(p, "a");
+    if (f) {
+        for (int i = 0; i < acts->n; i++)
+            fprintf(f, "%s\n", acts->v[i]);
+        fclose(f);
+    }
+    free(p);
+}
+
 /* ---- one node ---- */
 
 static void print_diff_lines(const kvlist_t *have, const kvlist_t *want, const char *layer)
@@ -1164,6 +1367,7 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
     strv_t layers = {0}, skipped = {0}, failed = {0}, held = {0};
     fchg_t fchg = {0};
     sb_t vdetail = {0};
+    strv_t pkg_acts = {0}, svc_acts = {0};
     int pushed = 1;
     char *err = NULL, *root = sim_root(o->store_dir, nd);
     int record, changed = 0;
@@ -1436,6 +1640,50 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
             }
             free(p);
             free(data);
+        } else if (!strcmp(layer, "pkg") || !strcmp(layer, "svc")) {
+            strv_t acts = {0};
+            if ((!strcmp(layer, "pkg") ? pkg_actions : svc_actions)(&have, &want, &acts, &err) < 0) {
+                printf("      %s\n", err);
+                free(err);
+                err = NULL;
+                strv_push(&failed, xstrdup(layer));
+            } else {
+                for (int i = 0; i < acts.n; i++)
+                    printf("      %s\n", acts.v[i]);
+                if (o->write && !rm.on)
+                    sim_actions(root, &acts);
+                for (int i = 0; i < acts.n; i++)
+                    strv_push(!strcmp(layer, "pkg") ? &pkg_acts : &svc_acts, xstrdup(acts.v[i]));
+                changed = 1;
+            }
+            strv_free(&acts);
+        } else if (!strcmp(layer, "fw")) {
+            char *data = fw_file(&want, &err);
+            char *p = xasprintf("%s/etc/nftables.d/cnc.nft", root);
+            if (!data) {
+                printf("      %s\n", err);
+                free(err);
+                err = NULL;
+                strv_push(&failed, xstrdup(layer));
+            } else {
+                printf("      file /etc/nftables.d/cnc.nft\n");
+                if (o->write && write_atomic(p, data, &err) < 0) {
+                    printf("      %s\n", err);
+                    free(err);
+                    err = NULL;
+                    strv_push(&failed, xstrdup(layer));
+                } else {
+                    changed = 1;
+                    if (o->write && !rm.on) {
+                        strv_t one = {0};
+                        strv_push(&one, xstrdup("nft /etc/nftables.d/cnc.nft"));
+                        sim_actions(root, &one);
+                        strv_free(&one);
+                    }
+                }
+            }
+            free(p);
+            free(data);
         } else {
             printf("      %s has no module yet; not applied\n", layer);
             strv_push(&skipped, xstrdup(layer));
@@ -1457,6 +1705,15 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
     if (rm.on && o->write) {
         int ok = 0;
         if (rm.reached) {
+            /* packages first among the actions, so their units exist for the reloads and starts after;
+             * the agent writes the files before any action, and apt keeps them (--force-confold) */
+            strv_t all = {0};
+            for (int i = 0; i < pkg_acts.n; i++)
+                strv_push(&all, xstrdup(pkg_acts.v[i]));
+            for (int i = 0; i < rm.actions.n; i++)
+                strv_push(&all, xstrdup(rm.actions.v[i]));
+            strv_free(&rm.actions);
+            rm.actions = all;
             for (int li = 0; li < layers.n; li++) {
                 const char *l = layers.v[li];
                 const kv_t *h = kv_get(&want, "hostname");
@@ -1468,7 +1725,11 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
                     strv_push(&rm.actions, xstrdup("reload systemd-networkd"));
                 else if (!strcmp(l, "sysctl"))
                     strv_push(&rm.actions, xstrdup("restart systemd-sysctl"));
+                else if (!strcmp(l, "fw"))
+                    strv_push(&rm.actions, xstrdup("nft /etc/nftables.d/cnc.nft"));
             }
+            for (int i = 0; i < svc_acts.n; i++)
+                strv_push(&rm.actions, xstrdup(svc_acts.v[i]));
             ok = remote_push(o->store_dir, nd, root, o->record, &rm) == 0;
         }
         if (!ok) {
@@ -1558,6 +1819,8 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
     strv_free(&skipped);
     strv_free(&failed);
     strv_free(&held);
+    strv_free(&pkg_acts);
+    strv_free(&svc_acts);
     kvlist_free(&want);
     kvlist_free(&have);
     free(root);

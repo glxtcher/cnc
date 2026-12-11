@@ -38,9 +38,18 @@ node is simulated: a directory that stands for its root,
 | `hostname` | `/etc/hostname` |
 | `net.<purpose>` (`ipv4`, `ipv6`, `gw`, `dns`, bound by `mac` or `dev`) | systemd-networkd, `/etc/systemd/network/10-cnc-<purpose>.network` |
 | `sysctl` | `/etc/sysctl.d/90-cnc.conf` |
+| `pkg[NAME].version` (a version, `latest` or `absent`) | the node's package manager: apt-get, dnf or apk |
+| `svc[UNIT].enabled` (`yes`/`no`), `svc[UNIT].state` (`running`/`stopped`) | systemctl enable/disable, start/stop |
+| `fw.policy` (`accept`/`drop`), `fw.allow[NAME]`, `fw.deny[NAME]` (`443/tcp`, `8000-8100/udp from 10.0.0.0/16,fd00::/8`) | an nftables table `inet cnc` in `/etc/nftables.d/cnc.nft`, loaded with `nft -f` |
 
-Other layers (`pkg`, `svc`, `fw`, ...) are listed in the plan as having no
-module yet and stay pending. `hw.*` are facts: an enrolled agent reports them
+On a node with an agent, the files are written first, then the actions run in
+this order: packages (apt keeps cnc's config files), host changes (hostname,
+network, sysctl, firewall), services, then the reloads confctl asked for. If
+one of them fails, the files go back. On a simulated node the
+actions are listed in `<root>/.cnc-actions`. Other layers (`users`, `disk`,
+...) are listed in the plan as having no module yet and stay pending.
+
+`hw.*` are facts: an enrolled agent reports them
 (see Agents); on simulated nodes you set them yourself
 (`cnc set cache[0].hw.ram 16G -i`). Calculations such as `{{ hw.ram / 4 }}`
 are worked out per node at apply time.
