@@ -87,6 +87,8 @@ typedef struct threadpool {
     int             pin_tasks;     /* pin every new task                */
     atomic_int      monitor_stop;
     pthread_t       monitor;
+    pthread_cond_t  monitor_cv;    /* wakes an idle monitor (monotonic clock) */
+    int             monitor_idle;  /* the monitor waits on monitor_cv     */
     range          *safe;
     int             nsafe;
     atomic_ulong    n_preempt, n_deferred;
@@ -329,6 +331,8 @@ static void *worker_main(void *arg)
         t->running = 1;
         p->nrunning++;
         w->cur = t;
+        if (p->monitor_idle)                    /* time slicing and deferred stops need it */
+            pthread_cond_signal(&p->monitor_cv);
         pthread_mutex_unlock(&p->lock);
 
         tl_cur = t;
@@ -348,14 +352,41 @@ static void *worker_main(void *arg)
 
 /* Timer thread: wakes sleepers, time-slices, and re-sends suspend requests
  * that were deferred because the task was in non-preemptible code. */
+/* With no task running there is nothing to slice or stop: the monitor then
+ * waits on monitor_cv until a worker picks up a task, or until the earliest
+ * sleeper is due, instead of ticking every millisecond. */
+static void monitor_idle_wait(threadpool_t *p)
+{
+    uint64_t first = 0;
+    for (qnode *n = p->sleepers.next; n != &p->sleepers; n = n->next) {
+        task_t *t = CONTAINER(n, task_t, sq);
+        if (!first || t->wake_at < first)
+            first = t->wake_at;
+    }
+    p->monitor_idle = 1;
+    if (!first) {
+        pthread_cond_wait(&p->monitor_cv, &p->lock);
+    } else if (first > now_ns()) {
+        struct timespec ts = { (time_t)(first / 1000000000ull), (long)(first % 1000000000ull) };
+        pthread_cond_timedwait(&p->monitor_cv, &p->lock, &ts);
+    }
+    p->monitor_idle = 0;
+}
+
 static void *monitor_main(void *arg)
 {
     threadpool_t*p = arg;
     struct timespec tick = { 0, 1000000 };   /* 1 ms */
 
+    pthread_mutex_lock(&p->lock);
     while (!atomic_load(&p->monitor_stop)) {
-        nanosleep(&tick, NULL);
-        pthread_mutex_lock(&p->lock);
+        if (p->nrunning == 0) {
+            monitor_idle_wait(p);
+        } else {
+            pthread_mutex_unlock(&p->lock);
+            nanosleep(&tick, NULL);
+            pthread_mutex_lock(&p->lock);
+        }
 
         uint64_t now = now_ns();
         int woke = 0;
@@ -408,8 +439,8 @@ static void *monitor_main(void *arg)
                 atomic_store(&w->preempt_seq, s);
             pthread_kill(w->th, p->signo);
         }
-        pthread_mutex_unlock(&p->lock);
     }
+    pthread_mutex_unlock(&p->lock);
     return NULL;
 }
 
@@ -488,6 +519,13 @@ threadpool_t*threadpool_create(const threadpool_config_t *cfg)
         return NULL;
     pthread_mutex_init(&p->lock, NULL);
     pthread_cond_init(&p->state_cv, NULL);
+    {
+        pthread_condattr_t ca;
+        pthread_condattr_init(&ca);
+        pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);   /* sleepers' wake_at is monotonic */
+        pthread_cond_init(&p->monitor_cv, &ca);
+        pthread_condattr_destroy(&ca);
+    }
     q_init(&p->globalq);
     q_init(&p->sleepers);
     q_init(&p->all);
@@ -553,7 +591,10 @@ void threadpool_destroy(threadpool_t *p)
 
     for (int i = 0; i < p->nw; i++)
         pthread_join(p->w[i].th, NULL);
+    pthread_mutex_lock(&p->lock);
     atomic_store(&p->monitor_stop, 1);
+    pthread_cond_signal(&p->monitor_cv);
+    pthread_mutex_unlock(&p->lock);
     if (p->monitor)
         pthread_join(p->monitor, NULL);
 
