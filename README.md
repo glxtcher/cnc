@@ -387,6 +387,8 @@ cnc set 'prod.app.mon.check[health].every' 30s -i
 cnc set 'prod.db.mon.check[mysql].svc' mysql -i
 cnc set 'prod.lb.mon.check[backends].haproxy' 'down > 0' -i
 cnc set 'prod.mon.check[raid].cmd' /usr/lib/nagios/plugins/check_raid -i
+cnc set 'prod.app.mon.check[errors].log' 'error > 20 / 5m' -i
+cnc set 'prod.app.mon.check[errors].source' nginx-error -i
 
 cnc mon                  # every node's checks, the bad ones first
 cnc mon app --failed     # only warn and crit
@@ -403,6 +405,7 @@ cnc mon -o json
 | `tcp` | `HOST:PORT` | a connect within the timeout, else crit; `warn`/`crit` on the time |
 | `haproxy` | `[BACKEND] down > N` | crit when more servers than that are DOWN on HAProxy's runtime socket |
 | `cmd` | a shell command | exit 0 ok, 1 warn, 2 crit, as Nagios plugins; its first line is the value |
+| `log` | `[LEVEL] [/PATTERN/] > N / WINDOW` | crit when more records than N match within the window (`error > 20 / 5m`, `/timed out/ >= 3 / 1m`); `warn` is a count; `source = NAME[,NAME]` (default: all of the node's) |
 
 Each check also takes `every` (default `60s`, at least `1s`) and `timeout`
 (default `10s`). `warn` and `crit` override the thresholds. A check whose
@@ -410,6 +413,7 @@ settings do not make sense shows as `warn` with the reason, so a typo does not
 pass quietly.
 
 - **On the node.** Every check runs in a thread of its own, so a slow one does not hold up the rest; a command is killed with its children at the timeout. The agent sends a check's state when it changes, and a summary of all of them every minute. Checks go on while the agent is disconnected, and the controller gets a summary as soon as it is back.
+- **Log checks.** The agent tails the check's sources the way `cnc analyse follow` does (through rotation and copytruncate), counting records at the level or matching the pattern within a sliding window; what was written in the window before the check started counts too. The sources come from the settings with the check, so the check reads only what `logs.source` declares, and the last matching records go with an alert as `lines`, after the source's `redact`. A log check runs every 10 s unless `every` says otherwise.
 - **On the controller.** `cnc serve` sends each agent its checks when it connects and when a setting changes (within 10 s). It adds two checks for every enrolled node: `node-silent` goes crit when the agent has sent nothing for 3 minutes, and `skew` goes warn when the node's clock is more than 1 s off the controller's.
 - **Where it is kept.** `$store/alerts/state` holds each check's state, since when, when it last ran, and its value, so `cnc mon` works without the server, and a restarted server keeps each state's since. Every change of state goes to the event log too (`cnc logs --failed`).
 - **Not applied.** `mon.*`, `logs.*` and `analyse.*` are cnc's own settings, like `cnc.*`: they take effect without `cnc apply`, and `cnc plan` leaves them out.
@@ -438,6 +442,7 @@ cnc alerts                                              # waiting to be posted, 
 - **Never lost.** Each alert is a file in `$store/alerts/queue/` until it is posted. A failed post is tried again after 10 s, 20 s, 40 s, ... up to every hour, across restarts of `cnc serve`; after a day it is given up and logged. `cnc alerts` shows what waits and why.
 - **Quiet in maintenance.** A node in `cnc maint`, or in the batch a rolling apply is working on, alerts nothing. Once it is ready, a state that still differs from the last one posted is posted.
 - **Logged.** Every alert, post and failure goes to the event log (`cnc logs`, `cnc logs ops`), and posts to `$store/alerts/log`. Logs name only the hook's site (`https://hooks.example.com`), as a path may hold a token.
+- **Log lines.** An alert of a log check carries `"lines"`: its last 5 matching records, redacted on the node.
 - **https** goes through OpenSSL's libssl, opened when first needed, so neither cnc nor cncd needs it to build. The certificate is checked against the system's store (`CNC_CA_FILE` names another) and against the host in the URL. `http` checks take `https://` the same way.
 
 ## Output
@@ -555,4 +560,5 @@ Logs: sources per node with the defaults of its layers, pulls and live
 follows over a side port, and analysis sessions (`cnc analyse`). Checks:
 `mon.check[NAME]` settings run by the agent, `node-silent` and `skew` from
 the controller, and `cnc mon`. Alerts: signed JSON posts to webhooks from a
-queue that survives restarts. Next: checks on log patterns.
+queue that survives restarts, and log checks that count matching records
+on the node and send the last ones with the alert.

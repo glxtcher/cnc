@@ -37,7 +37,7 @@ typedef struct {
 
 /* one alert as "TEXT\tJSON" */
 char *alert_line(const char *cluster, const char *node, const char *host, const char *check, int from, int to,
-                 const char *value, int64_t since, int64_t now);
+                 const char *value, const strv_t *lines, int64_t since, int64_t now);
 int alertq_add(const char *store, const char *cluster, const monnotify_t *n, const char *line, int64_t now,
                char **err);
 int alertq_list(const char *store, alertq_t **out, int *n); /* oldest first */

@@ -4754,7 +4754,8 @@ static int mon_test(const opts_t *o, const char *cluster)
                 found = 1;
                 clock_gettime(CLOCK_REALTIME, &now);
                 ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-                line = alert_line(s.c.name, nm, nd->host, "test", MON_OK, MON_WARN, "a test alert from cnc mon test", ms, ms);
+                line = alert_line(s.c.name, nm, nd->host, "test", MON_OK, MON_WARN, "a test alert from cnc mon test", NULL,
+                                  ms, ms);
                 strv_push(&lines, line);
                 body = notify_body(s.c.name, &lines, ms);
                 if (notify_post(s.dir, nv[j].url, nv[j].secret, body, ms, &status, &err) == 0) {

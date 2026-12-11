@@ -11,6 +11,9 @@
  *       tcp = HOST:PORT    a connect works
  *       haproxy = [BACKEND] down > N    backend servers HAProxy has DOWN
  *       cmd = COMMAND      exit 0 ok, 1 warn, 2 crit (Nagios plugins); its first line is the value
+ *       log = [LEVEL] [/RE/] > N / WINDOW   crit when more records match in the window
+ *                          (error > 20 / 5m); .source = NAME[,NAME] (default: every one);
+ *                          warn = a count; the last matching lines go with the alert
  *   mon.check[NAME].every = 60s        how often (at least 1s)
  *   mon.check[NAME].timeout = 10s
  *   mon.check[NAME].warn / .crit       thresholds: 80%, 2.0, or a time for http and tcp (500ms, 2s)
@@ -20,12 +23,15 @@
  * is more than 1 s off).
  *
  * Wire form, controller to agent, CHECKS: repeated tag 1, nested: 1 name, 2 kind,
- * 3 target, 4 every ms, 5 timeout ms, 6 warn, 7 crit, 8 expect. It replaces the
+ * 3 target, 4 every ms, 5 timeout ms, 6 warn, 7 crit, 8 expect, 9 for a log check: a
+ * LOGQ body (logwire.h) with its sources, level and pattern, and the window in ms as
+ * its since. It replaces the
  * agent's checks; ones that did not change keep running and keep their state.
  *
  * Agent to controller, CHECK: on a change of state, and a summary of every
  * check once a minute. Repeated tag 1, nested: 1 name, 2 state (0 ok, 1 warn,
- * 2 crit), 3 value, 4 since (ms), 5 last run (ms); tag 9 the node's clock (ms),
+ * 2 crit), 3 value, 4 since (ms), 5 last run (ms), 6 a line (repeated: a log check's last
+ * matching records, redacted); tag 9 the node's clock (ms),
  * tag 10 "change" or "summary". A summary lists every check the agent has.
  */
 #ifndef CNC_MON_H
@@ -49,7 +55,15 @@ typedef struct {
     char *warn, *crit, *expect; /* "" when not set and the kind has no default */
     int every_ms, timeout_ms;
     int64_t for_ms;             /* how long a state must hold before it alerts; -1: mon.for's (not sent) */
+    uint8_t *logq;              /* log: a LOGQ body with its sources, level and pattern */
+    size_t logq_len;
 } moncheck_t;
+
+#define MON_LOG_EVERY_MS 10000
+#define MON_LOG_LINES 5
+
+/* "[LEVEL] [/RE/] > N / WINDOW" (or >= N): 0 ok, -1 bad. *level 0 when not given, *re NULL */
+int mon_log_parse(const char *expr, int *level, char **re, int *at_least, int64_t *window_ms);
 
 /* mon.notify[NAME]: where alerts go
  *   webhook = URL        http:// or https://, a POST of JSON
@@ -104,6 +118,7 @@ typedef struct {
     int64_t since, checked; /* epoch ms */
     int owner;              /* serve only: who sets it (MON_AGENT, MON_SERVE) */
     int notified;           /* the state the notifiers last heard of */
+    strv_t lines;           /* serve only, not kept: a log check's last matching lines */
 } monstate_t;
 
 enum { MON_AGENT, MON_SERVE };

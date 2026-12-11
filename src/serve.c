@@ -597,7 +597,7 @@ static void ment_set(const char *node, const char *check, int state, const char 
     if (!e) {
         ments = xrealloc(ments, sizeof(monstate_t) * (size_t)(nments + 1));
         e = &ments[nments++];
-        *e = (monstate_t){xstrdup(node), xstrdup(check), xstrdup(value), state, since, checked, owner, MON_OK};
+        *e = (monstate_t){xstrdup(node), xstrdup(check), xstrdup(value), state, since, checked, owner, MON_OK, {0}};
         if (state != MON_OK)
             logfail(node, "check %s: %s (%s)", check, mon_state_name(state), value);
         mon_dirty = mon_changed = 1;
@@ -626,6 +626,7 @@ static void ment_drop(int i)
     free(ments[i].node);
     free(ments[i].check);
     free(ments[i].value);
+    strv_free(&ments[i].lines);
     ments[i] = ments[--nments];
     mon_dirty = 1;
 }
@@ -903,6 +904,15 @@ static void mon_check_msg(const char *node, const msg_t *m)
             ment_set(node, name, st, value ? value : "", since ? strtoll(since, NULL, 10) : now,
                      checked ? strtoll(checked, NULL, 10) : now, MON_AGENT);
             strv_push(&seen, xstrdup(name));
+            if ((e = ment_find(node, name))) {
+                strv_free(&e->lines);
+                for (int k = 0; k < MON_LOG_LINES; k++) {
+                    char *l = tlv_get_str(cv, cl, 6, k);
+                    if (!l)
+                        break;
+                    strv_push(&e->lines, l);
+                }
+            }
         }
         free(name);
         free(value);
@@ -992,7 +1002,8 @@ static void mon_alerts(server_t *srv)
             continue;
         if (now - e->since < check_for(m, e->check))
             continue;
-        line = alert_line(srv->cluster, e->node, m->host, e->check, e->notified, e->state, e->value, e->since, now);
+        line = alert_line(srv->cluster, e->node, m->host, e->check, e->notified, e->state, e->value, &e->lines,
+                          e->since, now);
         for (int j = 0; j < m->nnotifies; j++) {
             char *err = NULL;
             if (!mon_notify_wants(&m->notifies[j], e->notified, e->state))

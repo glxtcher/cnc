@@ -1431,6 +1431,7 @@ typedef struct mcheck {
     int state;       /* -1 until it ran */
     int reported;    /* what the controller last heard, -1 nothing */
     char *value;
+    strv_t lines;    /* log checks: the last matching records */
     int64_t since, checked;
     int stop;        /* set (under mon_lock) when it left the list: the thread frees it */
 } mcheck_t;
@@ -1785,6 +1786,189 @@ static void *check_thread(void *arg)
     return NULL;
 }
 
+/* ---- log checks: the sources tailed, matches counted in a sliding window ---- */
+
+typedef struct {
+    int64_t *ts;      /* times of matching records, oldest first */
+    int n, cap;
+    char *lines[MON_LOG_LINES]; /* the last matching records, redacted; a ring */
+    int next_line;
+    regex_t *re;      /* the source's redact pattern, while it reads; or NULL */
+    int64_t window;
+} logwin_t;
+
+static int logwin_rec(void *ctx, const logrec_t *r)
+{
+    logwin_t *w = ctx;
+    sb_t red = {0};
+    const char *text = r->text;
+    size_t len = r->len, nl;
+    if (w->n == w->cap) {
+        w->cap = w->cap ? w->cap * 2 : 64;
+        w->ts = xrealloc(w->ts, sizeof(int64_t) * (size_t)w->cap);
+    }
+    w->ts[w->n++] = r->ms;
+    if (w->re) {
+        redact_into(w->re, r->text, r->len, &red);
+        text = red.s;
+        len = red.len;
+    }
+    nl = 0;
+    while (nl < len && text[nl] != '\n')
+        nl++;
+    free(w->lines[w->next_line]);
+    w->lines[w->next_line] = xstrndup(text, nl > 300 ? 300 : nl);
+    w->next_line = (w->next_line + 1) % MON_LOG_LINES;
+    sb_free(&red);
+    return 0;
+}
+
+/* drops what fell out of the window; how many are left */
+static int logwin_count(logwin_t *w, int64_t now)
+{
+    int keep = 0;
+    /* records can come slightly out of order across sources: look at each */
+    for (int i = 0; i < w->n; i++)
+        if (w->ts[i] >= now - w->window)
+            w->ts[keep++] = w->ts[i];
+    w->n = keep;
+    return keep;
+}
+
+static void *log_thread(void *arg)
+{
+    mcheck_t *k = arg;
+    logq_t q;
+    logtail_t **tails = NULL;
+    regex_t *redact = NULL;
+    int *has_redact = NULL, nt = 0, stop = 0;
+    logwin_t w;
+    char *err = NULL, *problem = NULL;
+    int64_t next_grade = 0;
+
+    memset(&w, 0, sizeof w);
+    memset(&q, 0, sizeof q);
+    if (logq_decode(k->def.logq, k->def.logq_len, &q, &err) < 0) {
+        problem = xasprintf("bad log check from the controller: %s", err);
+        free(err);
+        err = NULL;
+    } else {
+        int64_t now = wall_ms();
+        logquery_t lq = {0};
+        w.window = q.since > 0 ? q.since : 300000;
+        tails = xcalloc((size_t)q.nsrc + 1, sizeof(logtail_t *));
+        redact = xcalloc((size_t)q.nsrc + 1, sizeof(regex_t));
+        has_redact = xcalloc((size_t)q.nsrc + 1, sizeof(int));
+        lq.min_level = q.min_level;
+        lq.grep = q.grep;
+        lq.since = now - w.window; /* what is in the window already counts */
+        for (int i = 0; i < q.nsrc; i++) {
+            /* as a pull reads it: a path under CNCD_ROOT */
+            char *target = q.src[i].journal ? xasprintf("journal:%s", q.src[i].journal)
+                                            : xasprintf("%s%s", node_root(), q.src[i].path);
+            long passed = 0;
+            logfmt_t fmt;
+            lq.format = q.src[i].format;
+            lq.tz = q.src[i].tz;
+            if (q.src[i].redact && regcomp(&redact[i], q.src[i].redact, REG_EXTENDED) == 0)
+                has_redact[i] = 1;
+            w.re = has_redact[i] ? &redact[i] : NULL;
+            tails[i] = logtail_open(target, &lq, logwin_rec, &w, &fmt, &passed, &err);
+            if (!tails[i]) {
+                free(problem);
+                problem = xasprintf("%s: %s", q.src[i].name, err);
+                free(err);
+                err = NULL;
+            }
+            free(target);
+        }
+        nt = q.nsrc;
+    }
+    while (!stop) {
+        int64_t now = wall_ms();
+        struct pollfd pf[64];
+        int np = 0;
+        for (int i = 0; i < nt; i++) {
+            if (!tails[i])
+                continue;
+            w.re = has_redact[i] ? &redact[i] : NULL;
+            if (logtail_read(tails[i], &err) < 0) {
+                free(problem);
+                problem = xasprintf("%s: %s", q.src[i].name, err);
+                free(err);
+                err = NULL;
+            }
+        }
+        if (now >= next_grade) {
+            int n = logwin_count(&w, now), st;
+            char *value;
+            strv_t lines = {0};
+            if (problem) {
+                st = MON_WARN;
+                value = xasprintf("cannot read: %s", problem);
+            } else {
+                st = mon_grade(&k->def, (double)n);
+                const char *slash = strrchr(k->def.target, '/');
+                value = xasprintf("%d matching record%s in %s", n, n == 1 ? "" : "s",
+                                  slash ? slash + 1 + strspn(slash + 1, " ") : "the window");
+            }
+            for (int i = 0; i < MON_LOG_LINES; i++) {
+                char *l = w.lines[(w.next_line + i) % MON_LOG_LINES];
+                if (l)
+                    strv_push(&lines, xstrdup(l));
+            }
+            pthread_mutex_lock(&mon_lock);
+            if (!k->stop) {
+                k->checked = now;
+                if (st != k->state) {
+                    k->state = st;
+                    k->since = now;
+                    pthread_cond_broadcast(&mon_cond);
+                }
+                free(k->value);
+                k->value = value;
+                value = NULL;
+                strv_free(&k->lines);
+                k->lines = lines;
+                memset(&lines, 0, sizeof lines);
+            }
+            pthread_mutex_unlock(&mon_lock);
+            free(value);
+            strv_free(&lines);
+            next_grade = now + k->def.every_ms;
+        }
+        for (int i = 0; i < nt && np < 64; i++)
+            if (tails[i] && logtail_fd(tails[i]) >= 0)
+                pf[np++] = (struct pollfd){logtail_fd(tails[i]), POLLIN, 0};
+        if (np)
+            poll(pf, (nfds_t)np, 1000);
+        else
+            sleep(1);
+        pthread_mutex_lock(&mon_lock);
+        stop = k->stop;
+        pthread_mutex_unlock(&mon_lock);
+    }
+    for (int i = 0; i < nt; i++) {
+        if (tails[i])
+            logtail_close(tails[i]);
+        if (has_redact[i])
+            regfree(&redact[i]);
+    }
+    free(tails);
+    free(redact);
+    free(has_redact);
+    for (int i = 0; i < MON_LOG_LINES; i++)
+        free(w.lines[i]);
+    free(w.ts);
+    free(problem);
+    logq_free(&q);
+    mon_checks_free(&k->def, 1);
+    free(k->value);
+    strv_free(&k->lines);
+    free(k);
+    return NULL;
+}
+
 static int summary_ms(void)
 {
     const char *e = getenv("CNCD_MON_SUMMARY_MS");
@@ -1802,6 +1986,8 @@ static void add_state(tlv_t *t, mcheck_t *k)
     tlv_add_str(&c, 4, n);
     snprintf(n, sizeof n, "%lld", (long long)k->checked);
     tlv_add_str(&c, 5, n);
+    for (int i = 0; i < k->lines.n; i++)
+        tlv_add_str(&c, 6, k->lines.v[i]);
     tlv_add(t, 1, c.buf, c.len);
     tlv_free(&c);
     k->reported = k->state;
@@ -1855,7 +2041,7 @@ static void mon_set(const msg_t *m)
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&at, 256 * 1024);
+    pthread_attr_setstacksize(&at, 1024 * 1024); /* log checks parse and read in it */
     pthread_mutex_lock(&mon_lock);
     for (mcheck_t **pp = &mchecks; *pp;) {
         mcheck_t *k = *pp;
@@ -1880,7 +2066,7 @@ static void mon_set(const msg_t *m)
         k->def = defs[i];
         memset(&defs[i], 0, sizeof defs[i]);
         k->state = k->reported = -1;
-        if (pthread_create(&th, &at, check_thread, k) != 0) {
+        if (pthread_create(&th, &at, !strcmp(k->def.kind, "log") ? log_thread : check_thread, k) != 0) {
             fprintf(stderr, "cncd: cannot start check %s: %s\n", k->def.name, strerror(errno));
             mon_checks_free(&k->def, 1);
             free(k);
