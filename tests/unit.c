@@ -856,8 +856,8 @@ static void test_mon(void)
 
     {
         char tmpl[] = "/tmp/cnc-unit-XXXXXX", *dir = mkdtemp(tmpl), *p;
-        monstate_t w[2] = {{"web[0]", "root", "91%\tused", MON_CRIT, 1000, 2000, MON_AGENT, MON_WARN},
-                           {"web[1]", "skew", "", MON_OK, 3, 4, MON_SERVE, MON_OK}}, *r = NULL;
+        monstate_t w[2] = {{"web[0]", "root", "91%\tused", MON_CRIT, 1000, 2000, MON_AGENT, MON_WARN, {0}},
+                           {"web[1]", "skew", "", MON_OK, 3, 4, MON_SERVE, MON_OK, {0}}}, *r = NULL;
         int nr = -1;
         CHECK(dir != NULL);
         if (!dir)
@@ -979,10 +979,10 @@ static void test_notify(void)
     kvlist_free(&kv);
     CHECK(mon_for_default(&kv) == MON_FOR_MS);
 
-    line = alert_line("prod", "web[0]", "web-1", "root", MON_OK, MON_CRIT, "93%\tused", 1000, 2000);
+    line = alert_line("prod", "web[0]", "web-1", "root", MON_OK, MON_CRIT, "93%\tused", NULL, 1000, 2000);
     CHECK(!strncmp(line, "web[0] root ok -> crit (93% used)\t{\"node\": \"prod.web[0]\"", 52));
     strv_push(&lines, line);
-    strv_push(&lines, alert_line("prod", "db[1]", "db-2", "mysql", MON_CRIT, MON_OK, "active", 3000, 4000));
+    strv_push(&lines, alert_line("prod", "db[1]", "db-2", "mysql", MON_CRIT, MON_OK, "active", NULL, 3000, 4000));
     body = notify_body("prod", &lines, 5000);
     {
         const char *want = "{\"cluster\": \"prod\", \"time\": 5000, \"text\": \"prod: web[0] root ok -> crit (93% used); "
@@ -1060,6 +1060,84 @@ static void test_notify(void)
     strv_free(&lines);
 }
 
+static void test_logcheck(void)
+{
+    int lv, at;
+    char *re;
+    int64_t win;
+    kvlist_t kv = {0};
+    strv_t bad = {0};
+    moncheck_t *v = NULL, *d = NULL;
+    tlv_t t = {0};
+    logq_t q;
+    char *err = NULL;
+    int n;
+
+    CHECK(mon_log_parse("error > 20 / 5m", &lv, &re, &at, &win) == 0 && lv == LL_ERROR && !re && at == 21 &&
+          win == 300000);
+    CHECK(mon_log_parse("/timed out|refused/ >= 3 / 1m", &lv, &re, &at, &win) == 0 && lv == 0 && re &&
+          !strcmp(re, "timed out|refused") && at == 3 && win == 60000);
+    free(re);
+    CHECK(mon_log_parse("warn /a/b/ > 0/30s", &lv, &re, &at, &win) == 0 && lv == LL_WARN && re && !strcmp(re, "a/b") &&
+          at == 1 && win == 30000);
+    free(re);
+    CHECK(mon_log_parse("> 5 / 1m", &lv, &re, &at, &win) < 0);         /* nothing to match */
+    CHECK(mon_log_parse("loud > 5 / 1m", &lv, &re, &at, &win) < 0);    /* not a level */
+    CHECK(mon_log_parse("/(/ > 5 / 1m", &lv, &re, &at, &win) < 0);     /* does not compile */
+    CHECK(mon_log_parse("error > 5", &lv, &re, &at, &win) < 0);        /* no window */
+    CHECK(mon_log_parse("error > 5 / 0s", &lv, &re, &at, &win) < 0);
+    CHECK(mon_log_parse("error < 5 / 1m", &lv, &re, &at, &win) < 0);
+
+    kv_add(&kv, "logs.source[app].path", "/var/log/app.log");
+    kv_add(&kv, "logs.source[app].redact", "password=[^ ]*");
+    kv_add(&kv, "logs.source[worker].path", "/var/log/worker.log");
+    kv_add(&kv, "mon.check[errors].log", "error > 20 / 5m");
+    kv_add(&kv, "mon.check[errors].source", "app");
+    kv_add(&kv, "mon.check[errors].warn", "5");
+    kv_add(&kv, "mon.check[gone].log", "error > 1 / 1m");
+    kv_add(&kv, "mon.check[gone].source", "nope");
+    kv_add(&kv, "mon.check[hard].crit", "9");
+    kv_add(&kv, "mon.check[hard].log", "error > 1 / 1m");
+    kv_add(&kv, "mon.check[odd].source", "app");
+    kv_add(&kv, "mon.check[odd].tcp", "h:1");
+    kv_add(&kv, "mon.check[slow].log", "/timeout/ > 0 / 1m");
+    n = mon_checks(&kv, &v, &bad);
+    CHECK(n == 2 && bad.n == 3);
+    CHECK(n == 2 && !strcmp(v[0].name, "errors") && !strcmp(v[0].crit, "21") && !strcmp(v[0].warn, "5") &&
+          v[0].every_ms == MON_LOG_EVERY_MS && v[0].logq);
+    CHECK(bad.n == 3 && strstr(bad.v[0], "no log source nope") && strstr(bad.v[1], "crit is in its expression") &&
+          strstr(bad.v[2], "source is for log checks"));
+    if (n == 2) {
+        CHECK(mon_grade(&v[0], 4) == MON_OK && mon_grade(&v[0], 5) == MON_WARN && mon_grade(&v[0], 21) == MON_CRIT);
+        CHECK(logq_decode(v[0].logq, v[0].logq_len, &q, &err) == 0);
+        CHECK(q.nsrc == 1 && !strcmp(q.src[0].name, "app") && q.src[0].redact && q.min_level == LL_ERROR &&
+              q.since == 300000);
+        logq_free(&q);
+        CHECK(logq_decode(v[1].logq, v[1].logq_len, &q, &err) == 0);
+        CHECK(q.nsrc == 2 && q.grep && !strcmp(q.grep, "timeout") && q.min_level == 0);
+        logq_free(&q);
+        mon_checks_encode(v, n, &t);
+        CHECK(mon_checks_decode(t.buf, t.len, &d) == 2);
+        CHECK(d && mon_check_eq(&v[0], &d[0]) && mon_check_eq(&v[1], &d[1]) && !mon_check_eq(&v[0], &d[1]));
+        mon_checks_free(d, 2);
+        free(d);
+        tlv_free(&t);
+    }
+    mon_checks_free(v, n);
+    free(v);
+    strv_free(&bad);
+    kvlist_free(&kv);
+    {
+        strv_t lines = {0};
+        char *line;
+        strv_push(&lines, xstrdup("ERROR \"db\" down"));
+        line = alert_line("p", "a[0]", "a-1", "errors", MON_OK, MON_CRIT, "21", &lines, 1, 2);
+        CHECK(strstr(line, ", \"lines\": [\"ERROR \\\"db\\\" down\"]}") != NULL);
+        free(line);
+        strv_free(&lines);
+    }
+}
+
 int main(void)
 {
     test_sha256();
@@ -1077,6 +1155,7 @@ int main(void)
     test_mon();
     test_http();
     test_notify();
+    test_logcheck();
     printf("unit: %d checks, %d failed\n", runs, fails);
     return fails ? 1 : 0;
 }

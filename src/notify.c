@@ -24,7 +24,7 @@ static char *one_line(const char *s)
 }
 
 char *alert_line(const char *cluster, const char *node, const char *host, const char *check, int from, int to,
-                 const char *value, int64_t since, int64_t now)
+                 const char *value, const strv_t *lines, int64_t since, int64_t now)
 {
     sb_t j = {0};
     char *full = xasprintf("%s.%s", cluster, node), *text, *v = one_line(value), *line;
@@ -36,7 +36,17 @@ char *alert_line(const char *cluster, const char *node, const char *host, const 
     json_str(&j, check);
     sb_addf(&j, ", \"from\": \"%s\", \"to\": \"%s\", \"value\": ", mon_state_name(from), mon_state_name(to));
     json_str(&j, v);
-    sb_addf(&j, ", \"since\": %lld, \"time\": %lld}", (long long)since, (long long)now);
+    sb_addf(&j, ", \"since\": %lld, \"time\": %lld", (long long)since, (long long)now);
+    if (lines && lines->n) {
+        sb_add(&j, ", \"lines\": [");
+        for (int i = 0; i < lines->n; i++) {
+            if (i)
+                sb_add(&j, ", ");
+            json_str(&j, lines->v[i]);
+        }
+        sb_addc(&j, ']');
+    }
+    sb_addc(&j, '}');
     text = xasprintf("%s %s %s -> %s (%s)", node, check, mon_state_name(from), mon_state_name(to), v);
     line = xasprintf("%s\t%s", text, j.s);
     free(text);

@@ -1,14 +1,18 @@
 /* mon.c - checks: settings, wire form, thresholds, the state file (see mon.h) */
 #define _GNU_SOURCE
 #include "mon.h"
+#include "logparse.h"
+#include "logsrc.h"
+#include "logwire.h"
 
 #include <ctype.h>
 #include <errno.h>
+#include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static const char *const KINDS[] = {"disk", "mem", "load", "svc", "http", "tcp", "haproxy", "cmd", NULL};
+static const char *const KINDS[] = {"disk", "mem", "load", "svc", "http", "tcp", "haproxy", "cmd", "log", NULL};
 
 static int is_kind(const char *f)
 {
@@ -72,6 +76,8 @@ int mon_threshold(const char *kind, const char *s, double *v)
         return -1;
     if (*end == '%' && (!strcmp(kind, "disk") || !strcmp(kind, "mem")))
         end++;
+    if (!strcmp(kind, "log") && *v != (double)(long long)*v)
+        return -1; /* a count */
     return *end ? -1 : 0;
 }
 
@@ -177,6 +183,70 @@ int mon_state_parse(const char *s)
     return -1;
 }
 
+int mon_log_parse(const char *expr, int *level, char **re, int *at_least, int64_t *window_ms)
+{
+    const char *p = expr, *op;
+    char word[32], win[32];
+    int n = -1, used = 0, ge;
+    *level = 0;
+    *re = NULL;
+    while (*p == ' ')
+        p++;
+    if (*p && *p != '/' && *p != '>') {
+        size_t l = strcspn(p, " />");
+        if (!l || l >= sizeof word)
+            return -1;
+        memcpy(word, p, l);
+        word[l] = 0;
+        if ((*level = log_level_parse(word)) <= 0)
+            return -1;
+        p += l;
+        while (*p == ' ')
+            p++;
+    }
+    if (*p == '/') {
+        const char *e;
+        regex_t rx;
+        /* the last / before the comparison closes it: a pattern may hold / itself */
+        op = strchr(p + 1, '>');
+        while (op && strchr(op + 1, '>'))
+            op = strchr(op + 1, '>');
+        e = NULL;
+        for (const char *q = p + 1; *q && (!op || q < op); q++)
+            if (*q == '/')
+                e = q;
+        if (!e || e == p + 1)
+            return -1;
+        *re = xstrndup(p + 1, (size_t)(e - p - 1));
+        if (regcomp(&rx, *re, REG_EXTENDED | REG_NOSUB) != 0) {
+            free(*re);
+            *re = NULL;
+            return -1;
+        }
+        regfree(&rx);
+        p = e + 1;
+        while (*p == ' ')
+            p++;
+    }
+    if (!*level && !*re)
+        goto bad;
+    ge = !strncmp(p, ">=", 2);
+    if (*p != '>')
+        goto bad;
+    p += ge ? 2 : 1;
+    if (sscanf(p, " %d / %31s%n", &n, win, &used) != 2 || p[used] || n < 0)
+        goto bad;
+    *at_least = ge ? n : n + 1;
+    *window_ms = mon_dur_ms(win);
+    if (*window_ms < 1000 || *window_ms > 86400000)
+        goto bad;
+    return 0;
+bad:
+    free(*re);
+    *re = NULL;
+    return -1;
+}
+
 /* ---- settings ---- */
 
 typedef struct {
@@ -217,7 +287,7 @@ static int reserved(const char *s)
     return !strcmp(s, "node-silent") || !strcmp(s, "skew");
 }
 
-static int one_check(const raw_t *r, moncheck_t *k, strv_t *bad)
+static int one_check(const raw_t *r, moncheck_t *k, strv_t *bad, const kvlist_t *st)
 {
     const char *kind = NULL, *v;
     double t;
@@ -237,14 +307,14 @@ static int one_check(const raw_t *r, moncheck_t *k, strv_t *bad)
             }
             kind = f;
         } else if (strcmp(f, "every") && strcmp(f, "timeout") && strcmp(f, "warn") && strcmp(f, "crit") &&
-                   strcmp(f, "expect") && strcmp(f, "for")) {
-            bad_add(bad, r->name, "unknown field %s (a kind: disk mem load svc http tcp haproxy cmd; every, "
-                                  "timeout, warn, crit, expect, for)", f);
+                   strcmp(f, "expect") && strcmp(f, "for") && strcmp(f, "source")) {
+            bad_add(bad, r->name, "unknown field %s (a kind: disk mem load svc http tcp haproxy cmd log; every, "
+                                  "timeout, warn, crit, expect, for, source)", f);
             return -1;
         }
     }
     if (!kind) {
-        bad_add(bad, r->name, "no kind: set one of disk mem load svc http tcp haproxy cmd");
+        bad_add(bad, r->name, "no kind: set one of disk mem load svc http tcp haproxy cmd log");
         return -1;
     }
     v = raw_get(r, kind);
@@ -277,10 +347,84 @@ static int one_check(const raw_t *r, moncheck_t *k, strv_t *bad)
         }
         free(be);
     }
+    if (raw_get(r, "source") && strcmp(kind, "log")) {
+        bad_add(bad, r->name, "source is for log checks");
+        return -1;
+    }
+    if (!strcmp(kind, "log")) {
+        int lv, at;
+        char *re;
+        int64_t win;
+        if (mon_log_parse(v, &lv, &re, &at, &win) < 0) {
+            bad_add(bad, r->name, "log takes [LEVEL] [/PATTERN/] > N / WINDOW, like error > 20 / 5m");
+            return -1;
+        }
+        if (raw_get(r, "crit")) {
+            free(re);
+            bad_add(bad, r->name, "a log check's crit is in its expression (> N / WINDOW)");
+            return -1;
+        }
+        {
+            logq_t q = {0};
+            logsrc_t *all = NULL;
+            int na = logsrc_list(st, &all);
+            const char *want = raw_get(r, "source");
+            tlv_t lt = {0};
+            q.src = xcalloc((size_t)na + 1, sizeof(logsrc_t));
+            for (int i = 0; i < na; i++) {
+                int pick = !want;
+                if (want) {
+                    strv_t w = strv_split(want, ',');
+                    for (int j = 0; j < w.n; j++)
+                        if (!strcmp(trim(w.v[j]), all[i].name))
+                            pick = 1;
+                    strv_free(&w);
+                }
+                if (pick)
+                    q.src[q.nsrc++] = all[i];
+            }
+            if (want) {
+                strv_t w = strv_split(want, ',');
+                for (int j = 0; j < w.n; j++) {
+                    int found = 0;
+                    for (int i = 0; i < q.nsrc; i++)
+                        if (!strcmp(trim(w.v[j]), q.src[i].name))
+                            found = 1;
+                    if (!found) {
+                        bad_add(bad, r->name, "this node has no log source %s (cnc analyse sources)", trim(w.v[j]));
+                        strv_free(&w);
+                        free(q.src);
+                        logsrc_free(all, na);
+                        free(re);
+                        return -1;
+                    }
+                }
+                strv_free(&w);
+            }
+            if (!q.nsrc) {
+                bad_add(bad, r->name, "this node has no log sources (logs.source[NAME])");
+                free(q.src);
+                logsrc_free(all, na);
+                free(re);
+                return -1;
+            }
+            q.port = 1; /* LOGQ wants one; a log check sends nothing anywhere */
+            q.min_level = lv;
+            q.grep = re;
+            q.follow = 1;
+            q.since = win; /* the window, for the agent */
+            logq_encode(&q, &lt);
+            k->logq = lt.buf;
+            k->logq_len = lt.len;
+            free(q.src); /* the sources are all's */
+            logsrc_free(all, na);
+            free(re);
+        }
+    }
     k->name = xstrdup(r->name);
     k->kind = xstrdup(kind);
     k->target = xstrdup(v);
-    k->every_ms = MON_EVERY_MS;
+    k->every_ms = !strcmp(kind, "log") ? MON_LOG_EVERY_MS : MON_EVERY_MS;
     k->timeout_ms = MON_TIMEOUT_MS;
     k->for_ms = -1;
     if ((v = raw_get(r, "for"))) {
@@ -309,6 +453,16 @@ static int one_check(const raw_t *r, moncheck_t *k, strv_t *bad)
     {
         const char *dw = !strcmp(kind, "disk") ? "80%" : !strcmp(kind, "mem") ? "90%" : !strcmp(kind, "load") ? "2.0" : "";
         const char *dc = !strcmp(kind, "disk") ? "90%" : !strcmp(kind, "mem") ? "95%" : !strcmp(kind, "load") ? "4.0" : "";
+        char logc[24] = "";
+        if (!strcmp(kind, "log")) {
+            int lv, at;
+            char *re;
+            int64_t win;
+            mon_log_parse(k->target, &lv, &re, &at, &win);
+            free(re);
+            snprintf(logc, sizeof logc, "%d", at);
+            dc = logc;
+        }
         const char *w = raw_get(r, "warn"), *c = raw_get(r, "crit");
         int takes = strcmp(kind, "svc") && strcmp(kind, "cmd") && strcmp(kind, "haproxy");
         if ((w || c) && !takes) {
@@ -320,8 +474,10 @@ static int one_check(const raw_t *r, moncheck_t *k, strv_t *bad)
         k->crit = xstrdup(c ? c : dc);
         if ((*k->warn && mon_threshold(kind, k->warn, &t) < 0) || (*k->crit && mon_threshold(kind, k->crit, &t) < 0)) {
             bad_add(bad, r->name, "warn = %s, crit = %s: %s", k->warn, k->crit,
-                    is_time_kind(kind) ? "times, like 500ms or 2s" : !strcmp(kind, "load") ? "numbers, like 2.0"
-                                                                                            : "percentages, like 80%");
+                    is_time_kind(kind)       ? "times, like 500ms or 2s"
+                    : !strcmp(kind, "load") ? "numbers, like 2.0"
+                    : !strcmp(kind, "log")  ? "a count of records, like 10"
+                                            : "percentages, like 80%");
             goto fail;
         }
     }
@@ -380,7 +536,7 @@ int mon_checks(const kvlist_t *st, moncheck_t **out, strv_t *bad)
     if (nr)
         *out = xcalloc((size_t)nr, sizeof(moncheck_t));
     for (int j = 0; j < nr; j++) {
-        if (one_check(&r[j], &(*out)[n], bad) == 0)
+        if (one_check(&r[j], &(*out)[n], bad, st) == 0)
             n++;
         free(r[j].name);
         strv_free(&r[j].f);
@@ -399,6 +555,7 @@ void mon_checks_free(moncheck_t *v, int n)
         free(v[i].warn);
         free(v[i].crit);
         free(v[i].expect);
+        free(v[i].logq);
     }
 }
 
@@ -414,6 +571,8 @@ void mon_checks_encode(const moncheck_t *v, int n, tlv_t *t)
         tlv_add_str(&c, 6, v[i].warn ? v[i].warn : "");
         tlv_add_str(&c, 7, v[i].crit ? v[i].crit : "");
         tlv_add_str(&c, 8, v[i].expect ? v[i].expect : "");
+        if (v[i].logq)
+            tlv_add(&c, 9, v[i].logq, v[i].logq_len);
         tlv_add(t, 1, c.buf, c.len);
         tlv_free(&c);
     }
@@ -435,6 +594,15 @@ int mon_checks_decode(const uint8_t *b, size_t len, moncheck_t **out)
         k.warn = tlv_get_str(cv, cl, 6, 0);
         k.crit = tlv_get_str(cv, cl, 7, 0);
         k.expect = tlv_get_str(cv, cl, 8, 0);
+        {
+            const uint8_t *lq;
+            size_t ll;
+            if (tlv_get(cv, cl, 9, 0, &lq, &ll) == 0) {
+                k.logq = xmalloc(ll + 1);
+                memcpy(k.logq, lq, ll);
+                k.logq_len = ll;
+            }
+        }
         if (!k.name || !k.kind || !k.target || !is_kind(k.kind)) {
             mon_checks_free(&k, 1);
             continue;
@@ -465,7 +633,8 @@ int mon_check_eq(const moncheck_t *a, const moncheck_t *b)
 {
     return str_eq(a->name, b->name) && str_eq(a->kind, b->kind) && str_eq(a->target, b->target) &&
            str_eq(a->warn, b->warn) && str_eq(a->crit, b->crit) && str_eq(a->expect, b->expect) &&
-           a->every_ms == b->every_ms && a->timeout_ms == b->timeout_ms;
+           a->every_ms == b->every_ms && a->timeout_ms == b->timeout_ms && a->logq_len == b->logq_len &&
+           (!a->logq_len || !memcmp(a->logq, b->logq, a->logq_len));
 }
 
 /* ---- the state file ---- */
@@ -505,7 +674,7 @@ int mon_state_read(const char *path, monstate_t **out, int *n)
         nt = k == 7 ? mon_state_parse(f[6]) : -1;
         *out = xrealloc(*out, sizeof(monstate_t) * (size_t)(*n + 1));
         (*out)[*n] = (monstate_t){xstrdup(f[0]), xstrdup(f[1]), xstrdup(f[5]), st, strtoll(f[3], NULL, 10),
-                                  strtoll(f[4], NULL, 10), MON_AGENT, nt >= 0 ? nt : st};
+                                  strtoll(f[4], NULL, 10), MON_AGENT, nt >= 0 ? nt : st, {0}};
         (*n)++;
     }
     free(text);
@@ -535,6 +704,7 @@ void mon_state_free(monstate_t *v, int n)
         free(v[i].node);
         free(v[i].check);
         free(v[i].value);
+        strv_free(&v[i].lines);
     }
     free(v);
 }

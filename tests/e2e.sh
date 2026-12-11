@@ -1154,6 +1154,40 @@ s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b'set serve
     f ready db[0] -i >/dev/null 2>&1
     for i in $(seq 1 50); do [ "$(wc -l <"$CNC_HOME/hook.log")" -gt "$n0" ] && break; sleep 0.2; done
     contains "posted once ready" "raid ok -> crit" sh -c "tail -1 \"$CNC_HOME/hook.log\""
+    # a log check: matches counted on the node, the last lines (redacted) with the alert
+    f set 'db.logs.source[checks].path' /var/log/app/checks.log -i >/dev/null
+    f set 'db.logs.source[checks].redact' 'password=[^ ]*' -i >/dev/null
+    f set 'db.mon.check[errors].log' 'error > 1 / 1m' -i >/dev/null
+    f set 'db.mon.check[errors].every' 1s -i >/dev/null
+    f set 'db.mon.check[errors].warn' 1 -i >/dev/null
+    f set 'db.mon.check[nosrc].log' 'error > 1 / 1m' -i >/dev/null
+    f set 'db.mon.check[nosrc].source' nope -i >/dev/null
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) INFO started" >"$node/var/log/app/checks.log"
+    for i in $(seq 1 50); do f mon db | grep ' errors ' | grep -q 'matching' && f mon db | grep -q 'no log source nope' && break; sleep 0.2; done
+    contains "log check: none yet" "0 matching records in 1m" sh -c "\"$CNC\" -c farm mon db | grep ' errors ' | grep ' ok '"
+    contains "log check: unknown source" "bad setting: this node has no log source nope" f mon db
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) ERROR db gone password=hunter2" >>"$node/var/log/app/checks.log"
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) INFO retrying" >>"$node/var/log/app/checks.log"
+    for i in $(seq 1 50); do f mon db | grep ' errors ' | grep -q warn && break; sleep 0.2; done
+    contains "log check: warn at one" "1 matching record in 1m" sh -c "\"$CNC\" -c farm mon db | grep ' errors ' | grep warn"
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) ERROR db gone again password=hunter2" >>"$node/var/log/app/checks.log"
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) INFO retrying" >>"$node/var/log/app/checks.log"
+    for i in $(seq 1 50); do grep -q 'errors warn -> crit' "$CNC_HOME/hook.log" && break; sleep 0.2; done
+    expect "log check: the alert has the lines, redacted" "ok" python3 -c "
+import json, sys
+for l in open(sys.argv[1]):
+    for a in json.loads(json.loads(l)['body'])['alerts']:
+        if a['check'] == 'errors' and a['to'] == 'crit':
+            assert a['value'] == '2 matching records in 1m', a['value']
+            assert len(a['lines']) == 2 and a['lines'][1].endswith('ERROR db gone again ***'), a['lines']
+            assert 'hunter2' not in l
+            print('ok')
+            sys.exit(0)
+print('no alert')" "$CNC_HOME/hook.log"
+    for k in 'db.logs.source[checks].path' 'db.logs.source[checks].redact' 'db.mon.check[errors].log' \
+        'db.mon.check[errors].every' 'db.mon.check[errors].warn' 'db.mon.check[nosrc].log' 'db.mon.check[nosrc].source'; do
+        f rm "$k" -i >/dev/null
+    done
     # a test alert, now, from the command line
     contains "mon test" "posted a test alert for farm.db[0] to http://127.0.0.1:$hport (HTTP 200), signed" f mon test ops db
     contains "mon test posted" "a test alert from cnc mon test" sh -c "tail -1 \"$CNC_HOME/hook.log\""
