@@ -10,8 +10,11 @@
 #include "backup.h"
 #include "logsrc.h"
 #include "logpull.h"
+#include "session.h"
 
 #include <ctype.h>
+#include <dlfcn.h>
+#include <signal.h>
 #include <regex.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -67,6 +70,12 @@ static const char *usage_text =
     "  analyse fetch [NODES]              pull their logs and print them merged by time, host,\n"
     "                                     service; --source NAME[,NAME] --since T --until T\n"
     "                                     --level L --grep RE --ports RANGE (else analyse.ports)\n"
+    "  analyse [-s NAME]                  a shell on an analysis session (pulled logs, kept)\n"
+    "  analyse pull [NODES]               pull into the session; filters as for fetch\n"
+    "  analyse show|export [NODES]        the session merged (export: JSON); --since --until\n"
+    "                                     --level --grep --source -o json\n"
+    "  analyse grep RE | around TIME [SPAN] | count [by host,service,...] [per 1m]\n"
+    "  analyse list | use NAME | drop NAME  sessions (capped at analyse.max, 7 days unused)\n"
     "  backup FILE|-                      the cluster's store in one file: journal, snapshot,\n"
     "                                     controller keys, agents, node states, file versions\n"
     "  restore FILE|- [-i]                check a backup and put it in place; an existing store\n"
@@ -115,6 +124,7 @@ typedef struct {
     const char *grep;  /* --grep RE */
     const char *source; /* --source NAME[,NAME] */
     const char *ports; /* --ports RANGE */
+    const char *session; /* -s NAME */
     int failed;        /* --failed */
     int follow;        /* -f */
     int json;          /* -o json */
@@ -184,6 +194,8 @@ static void parse_opts(int argc, char **argv, opts_t *o)
             o->source = argv[++i];
         else if (!strcmp(a, "--ports") && i + 1 < argc)
             o->ports = argv[++i];
+        else if ((!strcmp(a, "-s") || !strcmp(a, "--session")) && i + 1 < argc)
+            o->session = argv[++i];
         else if (!strcmp(a, "--failed"))
             o->failed = 1;
         else if (!strcmp(a, "-f") || !strcmp(a, "--follow"))
@@ -2915,13 +2927,270 @@ static int analyse_sources(const opts_t *o, const char *cluster)
     return 0;
 }
 
-/* ---- pulling logs ---- */
+/* ---- pulling logs and analysis sessions ---- */
+
+/* 500ms, 30s, 15m, 2h, 1d */
+static int parse_dur(const char *s, int64_t *ms)
+{
+    char *end;
+    double v = strtod(s, &end);
+    if (end == s || v <= 0)
+        return -1;
+    if (!strcmp(end, "ms"))
+        *ms = (int64_t)v;
+    else if (!strcmp(end, "s") || !*end)
+        *ms = (int64_t)(v * 1000);
+    else if (!strcmp(end, "m"))
+        *ms = (int64_t)(v * 60000);
+    else if (!strcmp(end, "h"))
+        *ms = (int64_t)(v * 3600000);
+    else if (!strcmp(end, "d"))
+        *ms = (int64_t)(v * 86400000);
+    else
+        return -1;
+    return *ms > 0 ? 0 : -1;
+}
+
+/* what log_when takes, or a time of day (03:14, 03:14:07.250) on the local day of ref (now if 0) */
+static int when_at(const char *s, int64_t ref, int64_t *ms)
+{
+    int h, m, sec = 0, frac = 0, n = 0;
+    char fr[8] = "";
+    if ((sscanf(s, "%2d:%2d%n", &h, &m, &n) == 2 && !s[n]) ||
+        (sscanf(s, "%2d:%2d:%2d%n", &h, &m, &sec, &n) == 3 && !s[n]) ||
+        (sscanf(s, "%2d:%2d:%2d.%3[0-9]%n", &h, &m, &sec, fr, &n) == 4 && !s[n])) {
+        time_t t = ref ? (time_t)(ref / 1000) : time(NULL);
+        struct tm tm;
+        if (h > 23 || m > 59 || sec > 60)
+            return -1;
+        for (int i = 0; i < 3; i++)
+            frac = frac * 10 + (fr[i] ? fr[i] - '0' : 0);
+        localtime_r(&t, &tm);
+        tm.tm_hour = h;
+        tm.tm_min = m;
+        tm.tm_sec = sec;
+        tm.tm_isdst = -1;
+        *ms = (int64_t)mktime(&tm) * 1000 + frac;
+        return 0;
+    }
+    return log_when(s, ms);
+}
+
+static const char *when_help = "a time (2026-12-11T04:00, 04:00:12.250, epoch seconds or ms) or how long ago (90s, 15m, 2h, 3d)";
+
+static char *fmt_size(uint64_t b, char out[16])
+{
+    if (b >= 1ull << 30)
+        snprintf(out, 16, "%.1f GiB", (double)b / (1ull << 30));
+    else if (b >= 1ull << 20)
+        snprintf(out, 16, "%.1f MiB", (double)b / (1ull << 20));
+    else if (b >= 1024)
+        snprintf(out, 16, "%.1f KiB", (double)b / 1024);
+    else
+        snprintf(out, 16, "%llu B", (unsigned long long)b);
+    return out;
+}
+
+/* records out: text like the change log, or a JSON array written as it goes */
+typedef struct {
+    int json;
+    size_t n;
+} recout_t;
+
+static void rec_print(recout_t *ro, const char *node, const char *host, const char *service, const char *source,
+                      const strv_t *files, const logrec_t *r)
+{
+    char when[32];
+    if (ro->json) {
+        sb_t b = {0};
+        char *t = xstrndup(r->text, r->len);
+        sb_add(&b, ro->n ? ",\n  " : "[\n  ");
+        sb_addf(&b, "{\"ms\": %lld, \"node\": ", (long long)r->ms);
+        json_str(&b, node);
+        sb_add(&b, ", \"host\": ");
+        json_str(&b, host);
+        sb_add(&b, ", \"service\": ");
+        json_str(&b, service);
+        sb_add(&b, ", \"source\": ");
+        json_str(&b, source);
+        sb_add(&b, ", \"level\": ");
+        json_str(&b, log_level_name(r->level));
+        sb_add(&b, ", \"text\": ");
+        json_str(&b, t);
+        sb_add(&b, ", \"file\": ");
+        json_str(&b, files && r->file >= 0 && r->file < files->n ? files->v[r->file] : NULL);
+        sb_addf(&b, ", \"offset\": %llu, \"seq\": %llu}", (unsigned long long)r->offset, (unsigned long long)r->seq);
+        fputs(b.s, stdout);
+        sb_free(&b);
+        free(t);
+    } else {
+        int c = r->level >= LL_ERROR ? C_FAIL : r->level == LL_WARN ? C_WARN : -1;
+        printf("%s[%s]%s [%s%s%s] [%s] %s%.*s%s\n", col(C_DIM), log_fmt_time(r->ms, when), col(C_RESET), col(C_ADDR),
+               host, col(C_RESET), service, c >= 0 ? col(c) : "", (int)r->len, r->text, c >= 0 ? col(C_RESET) : "");
+    }
+    ro->n++;
+}
+
+static void rec_end(recout_t *ro)
+{
+    if (ro->json)
+        fputs(ro->n ? "\n]\n" : "[]\n", stdout);
+    fflush(stdout);
+}
+
+/* the nodes and sources of a pull, with the query */
+typedef struct {
+    pullnode_t *nodes;
+    logsrc_t **srcs;
+    int *nsrcs;
+    char **names;
+    int n;
+    logquery_t q;
+    strv_t want;
+    char *ports;
+} pullset_t;
+
+static void query_opts(const opts_t *o, int64_t ref, int64_t *since, int64_t *until, int *level, regex_t *re,
+                       int *has_re)
+{
+    if (o->since && when_at(o->since, ref, since) < 0)
+        die("--since %s: %s", o->since, when_help);
+    if (o->until && when_at(o->until, ref, until) < 0)
+        die("--until %s: %s", o->until, when_help);
+    if (o->level && (*level = log_level_parse(o->level)) < 0)
+        die("--level %s: trace, debug, info, notice, warn, error or crit", o->level);
+    if (o->grep) {
+        regex_t tmp, *r = re ? re : &tmp;
+        if (regcomp(r, o->grep, REG_EXTENDED | REG_NOSUB) != 0)
+            die("--grep %s: not an extended regular expression", o->grep);
+        if (!re)
+            regfree(&tmp);
+        else
+            *has_re = 1;
+    }
+}
+
+static void pullset_make(const opts_t *o, store_t *s, const char *addr, pullset_t *p)
+{
+    int *idx = NULL, any = 0;
+    char *err = NULL, *origin = NULL;
+    opts_t o2 = *o;
+    char *argv2[2] = {"analyse", (char *)addr};
+    strv_t online = {0};
+
+    memset(p, 0, sizeof *p);
+    query_opts(o, 0, &p->q.since, &p->q.until, &p->q.min_level, NULL, NULL);
+    p->q.grep = o->grep;
+    if (o->source)
+        p->want = strv_split(o->source, ',');
+    if (ctl_online(s->dir, &online) < 0)
+        die("cnc serve is not running: logs come from the agents connected to it");
+    strv_free(&online);
+    o2.args.v = argv2;
+    o2.args.n = addr ? 2 : 1;
+    p->n = pick_nodes(s, &o2, &idx);
+    p->nodes = xcalloc((size_t)p->n + 1, sizeof *p->nodes);
+    p->srcs = xcalloc((size_t)p->n + 1, sizeof *p->srcs);
+    p->nsrcs = xcalloc((size_t)p->n + 1, sizeof *p->nsrcs);
+    p->names = xcalloc((size_t)p->n + 1, sizeof *p->names);
+    for (int i = 0; i < p->n; i++) {
+        node_t *nd = &s->c.nodes[idx[i]];
+        kvlist_t st;
+        int ns = 0, k = 0;
+        if (node_state(&s->c, nd, &st, &err) < 0) {
+            p->nodes[i].err = err; /* this one only */
+            err = NULL;
+        } else {
+            ns = logsrc_list(&st, &p->srcs[i]);
+            kvlist_free(&st);
+        }
+        for (int j = 0; j < ns; j++) {
+            if (p->want.n && strv_find(&p->want, p->srcs[i][j].name) < 0)
+                continue; /* stays behind the ones asked for, freed with them */
+            if (k != j) {
+                logsrc_t tmp = p->srcs[i][k];
+                p->srcs[i][k] = p->srcs[i][j];
+                p->srcs[i][j] = tmp;
+            }
+            k++;
+        }
+        p->nsrcs[i] = ns;
+        p->names[i] = xasprintf("%s.%s[%d]", s->c.name, nd->group, nd->index);
+        p->nodes[i].group = nd->group;
+        p->nodes[i].index = nd->index;
+        p->nodes[i].host = nd->host;
+        p->nodes[i].src = p->srcs[i];
+        p->nodes[i].nsrc = k;
+        any += k > 0;
+    }
+    free(idx);
+    if (!any)
+        die(p->want.n ? "no node of these has a log source named %s (see cnc analyse sources)"
+                      : "these nodes have no log sources%s (see cnc analyse sources)",
+            p->want.n ? o->source : "");
+    if (!o->ports && level_value(&s->c, NULL, "analyse.ports", &p->ports, &origin, &err) < 0)
+        die("%s", err);
+    if (o->ports) {
+        free(p->ports);
+        p->ports = xstrdup(o->ports);
+    }
+    free(origin);
+}
+
+/* how each node went, on stderr; the number of failures */
+static int pullset_report(const opts_t *o, pullset_t *p, int *down)
+{
+    int failed = 0;
+    *down = 0;
+    for (int i = 0; i < p->n; i++) {
+        pullnode_t *nd = &p->nodes[i];
+        if (nd->err) {
+            fprintf(stderr, "%s %s: %s\n", p->names[i], nd->host, nd->err);
+            failed++;
+            (*down)++;
+            continue;
+        }
+        for (int k = 0; k < nd->nsrc; k++) {
+            if (nd->serr[k]) {
+                fprintf(stderr, "%s %s: %s: %s\n", p->names[i], nd->host, nd->src[k].name, nd->serr[k]);
+                failed++;
+            } else if (nd->src[k].path && !nd->files[k].n) {
+                fprintf(stderr, "%s %s: %s: no files at %s\n", p->names[i], nd->host, nd->src[k].name, nd->src[k].path);
+            } else if (o->verbose) {
+                fprintf(stderr, "%s %s: %s: %ld records (%s), %d files\n", p->names[i], nd->host, nd->src[k].name,
+                        nd->count[k], nd->fmt[k] ? nd->fmt[k] : "?", nd->files[k].n);
+            }
+        }
+        if (nd->skew_ms)
+            fprintf(stderr, "%s %s: its clock is %.1fs %s of this one; times are as the node wrote them\n", p->names[i],
+                    nd->host, (double)(nd->skew_ms < 0 ? -nd->skew_ms : nd->skew_ms) / 1000,
+                    nd->skew_ms > 0 ? "ahead" : "behind");
+    }
+    return failed;
+}
+
+static void pullset_free(pullset_t *p)
+{
+    for (int i = 0; i < p->n; i++) {
+        pullnode_free(&p->nodes[i]);
+        logsrc_free(p->srcs[i], p->nsrcs[i]);
+        free(p->names[i]);
+    }
+    free(p->nodes);
+    free(p->srcs);
+    free(p->nsrcs);
+    free(p->names);
+    free(p->ports);
+    strv_free(&p->want);
+}
+
+/* ---- fetch: pulled and printed, nothing kept ---- */
 
 typedef struct {
     int64_t ms;
     uint64_t seq;
     uint64_t offset;
-    size_t text;  /* in the arena */
+    size_t text; /* in the arena */
     uint32_t len, rank;
     int32_t file;
     uint16_t node, src;
@@ -2991,202 +3260,790 @@ static int rankkey_cmp(const void *a, const void *b)
 static int analyse_fetch(const opts_t *o, const char *cluster)
 {
     store_t s;
-    int *idx = NULL, n, failed = 0, down = 0, nkeys = 0, any = 0;
-    opts_t o2 = *o;
-    pullnode_t *nodes;
-    logsrc_t **srcs;
-    int *nsrcs;
-    char **names;
-    strv_t want = {0};
-    logquery_t q = {0};
+    pullset_t p;
     fetch_t f = {0};
     rankkey_t *keys;
-    char *err = NULL, *ports = NULL, *origin = NULL;
-    strv_t online = {0};
+    recout_t ro = {o->json, 0};
+    char *err = NULL;
+    int nkeys = 0, failed, down;
 
-    if (o->since && log_when(o->since, &q.since) < 0)
-        die("--since %s: a time (2026-12-11T04:00, 1796955627) or how long ago (90s, 15m, 2h, 3d)", o->since);
-    if (o->until && log_when(o->until, &q.until) < 0)
-        die("--until %s: a time (2026-12-11T04:00, 1796955627) or how long ago (90s, 15m, 2h, 3d)", o->until);
-    if (o->level && (q.min_level = log_level_parse(o->level)) < 0)
-        die("--level %s: trace, debug, info, notice, warn, error or crit", o->level);
-    if (o->grep) {
-        regex_t re;
-        if (regcomp(&re, o->grep, REG_EXTENDED | REG_NOSUB) != 0)
-            die("--grep %s: not an extended regular expression", o->grep);
-        regfree(&re);
-        q.grep = o->grep;
-    }
-    if (o->source)
-        want = strv_split(o->source, ',');
-
-    o2.args.v = o->args.v + 1;
-    o2.args.n = o->args.n - 1;
     store_open(&s, cluster, 0);
-    if (ctl_online(s.dir, &online) < 0)
-        die("cnc serve is not running: logs come from the agents connected to it");
-    strv_free(&online);
-    n = pick_nodes(&s, &o2, &idx);
-    nodes = xcalloc((size_t)n + 1, sizeof *nodes);
-    srcs = xcalloc((size_t)n + 1, sizeof *srcs);
-    nsrcs = xcalloc((size_t)n + 1, sizeof *nsrcs);
-    names = xcalloc((size_t)n + 1, sizeof *names);
-    f.rank = xcalloc((size_t)n + 1, sizeof *f.rank);
-    for (int i = 0; i < n; i++) {
-        node_t *nd = &s.c.nodes[idx[i]];
-        kvlist_t st;
-        int ns, k = 0;
-        if (node_state(&s.c, nd, &st, &err) < 0) {
-            nodes[i].err = err; /* this one only */
-            err = NULL;
-            ns = 0;
-        } else {
-            ns = logsrc_list(&st, &srcs[i]);
-            kvlist_free(&st);
-        }
-        /* only the sources asked for */
-        for (int j = 0; j < ns; j++) {
-            if (want.n && strv_find(&want, srcs[i][j].name) < 0)
-                continue; /* stays behind the ones asked for, freed with them */
-            if (k != j) {
-                logsrc_t tmp = srcs[i][k];
-                srcs[i][k] = srcs[i][j];
-                srcs[i][j] = tmp;
-            }
-            k++;
-        }
-        nsrcs[i] = ns;
-        names[i] = xasprintf("%s.%s[%d]", s.c.name, nd->group, nd->index);
-        nodes[i].group = nd->group;
-        nodes[i].index = nd->index;
-        nodes[i].host = nd->host;
-        nodes[i].src = srcs[i];
-        nodes[i].nsrc = k;
-        f.rank[i] = xcalloc((size_t)k + 1, sizeof **f.rank);
-        nkeys += k;
-        any += k > 0;
+    pullset_make(o, &s, o->args.n >= 3 ? o->args.v[2] : NULL, &p);
+    f.rank = xcalloc((size_t)p.n + 1, sizeof *f.rank);
+    for (int i = 0; i < p.n; i++) {
+        f.rank[i] = xcalloc((size_t)p.nodes[i].nsrc + 1, sizeof **f.rank);
+        nkeys += p.nodes[i].nsrc;
     }
-    if (!any)
-        die(want.n ? "no node of these has a log source named %s (see cnc analyse sources)"
-                   : "these nodes have no log sources%s (see cnc analyse sources)",
-            want.n ? o->source : "");
     keys = xcalloc((size_t)nkeys + 1, sizeof *keys);
     nkeys = 0;
-    for (int i = 0; i < n; i++)
-        for (int k = 0; k < nodes[i].nsrc; k++)
-            keys[nkeys++] = (rankkey_t){nodes[i].host, nodes[i].src[k].service, i, k};
+    for (int i = 0; i < p.n; i++)
+        for (int k = 0; k < p.nodes[i].nsrc; k++)
+            keys[nkeys++] = (rankkey_t){p.nodes[i].host, p.nodes[i].src[k].service, i, k};
     qsort(keys, (size_t)nkeys, sizeof *keys, rankkey_cmp);
     for (int r = 0; r < nkeys; r++)
         f.rank[keys[r].node][keys[r].src] = (uint32_t)r;
     free(keys);
 
-    if (!o->ports && level_value(&s.c, NULL, "analyse.ports", &ports, &origin, &err) < 0)
-        die("%s", err);
-    f.nodes = nodes;
-    if (logpull(s.dir, o->ports ? o->ports : ports, nodes, n, &q, fetch_rec, &f, &err) < 0)
+    f.nodes = p.nodes;
+    if (logpull(s.dir, p.ports, p.nodes, p.n, &p.q, fetch_rec, &f, &err) < 0)
         die("%s", err);
     qsort(f.v, f.n, sizeof *f.v, frec_cmp);
-
-    if (o->json)
-        fputs(f.n ? "[\n" : "[]\n", stdout);
     for (size_t i = 0; i < f.n; i++) {
         const frec_t *x = &f.v[i];
-        const pullnode_t *nd = &nodes[x->node];
-        const logsrc_t *src = &nd->src[x->src];
-        const char *text = f.arena.s + x->text;
-        char when[32];
-        if (o->json) {
-            sb_t b = {0};
-            char *t = xstrndup(text, x->len);
-            const strv_t *fl = &nd->files[x->src];
-            sb_addf(&b, "  {\"ms\": %lld, \"node\": ", (long long)x->ms);
-            json_str(&b, names[x->node]);
-            sb_add(&b, ", \"host\": ");
-            json_str(&b, nd->host);
-            sb_add(&b, ", \"service\": ");
-            json_str(&b, src->service);
-            sb_add(&b, ", \"source\": ");
-            json_str(&b, src->name);
-            sb_add(&b, ", \"level\": ");
-            json_str(&b, log_level_name(x->level));
-            sb_add(&b, ", \"text\": ");
-            json_str(&b, t);
-            sb_add(&b, ", \"file\": ");
-            json_str(&b, x->file >= 0 && x->file < fl->n ? fl->v[x->file] : NULL);
-            sb_addf(&b, ", \"offset\": %llu, \"seq\": %llu}%s\n", (unsigned long long)x->offset,
-                    (unsigned long long)x->seq, i + 1 < f.n ? "," : "");
-            fputs(b.s, stdout);
-            sb_free(&b);
-            free(t);
-        } else {
-            int c = x->level >= LL_ERROR ? C_FAIL : x->level == LL_WARN ? C_WARN : C_DIM;
-            printf("%s[%s]%s %s%s%s %s %s[%s]%s %.*s\n", col(C_DIM), log_fmt_time(x->ms, when), col(C_RESET),
-                   col(C_ADDR), nd->host, col(C_RESET), src->service, col(c), log_level_name(x->level), col(C_RESET),
-                   (int)x->len, text);
-        }
+        const pullnode_t *nd = &p.nodes[x->node];
+        logrec_t r = {0};
+        r.ms = x->ms;
+        r.level = x->level;
+        r.text = f.arena.s + x->text;
+        r.len = x->len;
+        r.file = x->file;
+        r.offset = x->offset;
+        r.seq = x->seq;
+        rec_print(&ro, p.names[x->node], nd->host, nd->src[x->src].service, nd->src[x->src].name, &nd->files[x->src],
+                  &r);
     }
-    if (o->json && f.n)
-        fputs("]\n", stdout);
-    fflush(stdout);
-
-    /* how each node went, where it does not mix with the records */
-    for (int i = 0; i < n; i++) {
-        pullnode_t *nd = &nodes[i];
-        if (nd->err) {
-            fprintf(stderr, "%s %s: %s\n", names[i], nd->host, nd->err);
-            failed++;
-            down++;
-        } else if (nd->nsrc) {
-            for (int k = 0; k < nd->nsrc; k++) {
-                if (nd->serr[k]) {
-                    fprintf(stderr, "%s %s: %s: %s\n", names[i], nd->host, nd->src[k].name, nd->serr[k]);
-                    failed++;
-                } else if (nd->src[k].path && !nd->files[k].n) {
-                    fprintf(stderr, "%s %s: %s: no files at %s\n", names[i], nd->host, nd->src[k].name,
-                            nd->src[k].path);
-                } else if (o->verbose) {
-                    fprintf(stderr, "%s %s: %s: %ld records (%s), %d files\n", names[i], nd->host, nd->src[k].name,
-                            nd->count[k], nd->fmt[k] ? nd->fmt[k] : "?", nd->files[k].n);
-                }
-            }
-            if (nd->skew_ms)
-                fprintf(stderr, "%s %s: its clock is %.1fs %s of this one; times are as the node wrote them\n",
-                        names[i], nd->host, (double)(nd->skew_ms < 0 ? -nd->skew_ms : nd->skew_ms) / 1000,
-                        nd->skew_ms > 0 ? "ahead" : "behind");
-        }
-    }
+    rec_end(&ro);
+    failed = pullset_report(o, &p, &down);
     if (o->verbose)
-        fprintf(stderr, "%zu records from %d of %d nodes\n", f.n, n - down, n);
-
-    for (int i = 0; i < n; i++) {
-        pullnode_free(&nodes[i]);
-        logsrc_free(srcs[i], nsrcs[i]);
+        fprintf(stderr, "%zu records from %d of %d nodes\n", f.n, p.n - down, p.n);
+    for (int i = 0; i < p.n; i++)
         free(f.rank[i]);
-        free(names[i]);
-    }
     free(f.rank);
     free(f.v);
     sb_free(&f.arena);
-    free(nodes);
-    free(srcs);
-    free(nsrcs);
-    free(names);
-    free(ports);
-    free(origin);
-    strv_free(&want);
-    free(idx);
+    pullset_free(&p);
     store_close(&s);
     return failed ? 1 : 0;
+}
+
+/* ---- sessions ---- */
+
+static void session_expire_note(const char *store)
+{
+    int n = asession_expire(store, ANALYSE_EXPIRE_DAYS);
+    if (n)
+        fprintf(stderr, "removed %d analysis session%s not used for %d days\n", n, n == 1 ? "" : "s",
+                ANALYSE_EXPIRE_DAYS);
+}
+
+typedef struct {
+    pullset_t *p;
+    segw_t ***w;
+    int failed;
+    char *err;
+} pullw_t;
+
+static int pull_rec(void *ctx, pullnode_t *nd, int src, const logrec_t *r)
+{
+    pullw_t *x = ctx;
+    segw_t *w = x->w[nd - x->p->nodes][src];
+    if (w && segw_add(w, r) < 0 && !x->failed) {
+        x->failed = 1;
+        x->err = xasprintf("cannot write the session: %s", strerror(errno));
+    }
+    return 0;
+}
+
+static int analyse_pull(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    pullset_t p;
+    asession_t ss;
+    pullw_t x = {0};
+    char *err = NULL, *name, *maxs = NULL, *origin = NULL, sz[16];
+    uint64_t max = ANALYSE_MAX_DEFAULT, records = 0, total = 0;
+    int failed, down, written = 0;
+    long trimmed;
+
+    store_open(&s, cluster, 0);
+    session_expire_note(s.dir);
+    name = asession_pick(s.dir, o->session);
+    pullset_make(o, &s, o->args.n >= 3 ? o->args.v[2] : NULL, &p);
+    if (level_value(&s.c, NULL, "analyse.max", &maxs, &origin, &err) < 0)
+        die("%s", err);
+    if (maxs) {
+        double q;
+        if (!parse_quantity(maxs, &q) || q < 1024 * 1024)
+            die("analyse.max %s: a size like 2G or 500M, at least 1M", maxs);
+        max = (uint64_t)q;
+    }
+    if (asession_open(s.dir, name, 1, &ss, &err) < 0)
+        die("%s", err);
+    asession_set_current(s.dir, name);
+    x.p = &p;
+    x.w = xcalloc((size_t)p.n + 1, sizeof *x.w);
+    for (int i = 0; i < p.n; i++) {
+        x.w[i] = xcalloc((size_t)p.nodes[i].nsrc + 1, sizeof **x.w);
+        for (int k = 0; k < p.nodes[i].nsrc; k++)
+            if (!(x.w[i][k] = segw_open(ss.dir, p.names[i], p.nodes[i].src[k].name, &err)))
+                die("%s", err);
+    }
+    if (logpull(s.dir, p.ports, p.nodes, p.n, &p.q, pull_rec, &x, &err) < 0)
+        die("%s", err);
+    /* a node or source that failed keeps what the session had of it */
+    for (int i = 0; i < p.n; i++)
+        for (int k = 0; k < p.nodes[i].nsrc; k++) {
+            pullnode_t *nd = &p.nodes[i];
+            segw_t *w = x.w[i][k];
+            if (nd->err || nd->serr[k] || x.failed) {
+                segw_abort(w);
+                continue;
+            }
+            {
+                segmeta_t m = {p.names[i], nd->host, nd->src[k].service, nd->src[k].name, nd->group,
+                               nd->fmt[k], nd->index, &nd->files[k], p.q.since, p.q.until};
+                records += segw_records(w);
+                if (segw_close(w, &m, &err) < 0)
+                    die("%s", err);
+                written++;
+            }
+        }
+    if (x.failed)
+        die("%s", x.err);
+    asession_close(&ss);
+    if (asession_open(s.dir, name, 0, &ss, &err) < 0)
+        die("%s", err);
+    trimmed = asession_trim(&ss, max, &err);
+    if (trimmed < 0)
+        die("%s", err);
+    for (int i = 0; i < ss.nseg; i++)
+        total += (uint64_t)ss.seg[i].size;
+    failed = pullset_report(o, &p, &down);
+    printf("session %s: pulled %llu records from %d of %d nodes (%d source%s); it holds %s\n", name,
+           (unsigned long long)records, p.n - down, p.n, written, written == 1 ? "" : "s", fmt_size(total, sz));
+    if (trimmed)
+        printf("session %s: over analyse.max (%s): the oldest %ld blocks were dropped\n", name, fmt_size(max, sz),
+               trimmed);
+    for (int i = 0; i < p.n; i++)
+        free(x.w[i]);
+    free(x.w);
+    asession_close(&ss);
+    pullset_free(&p);
+    free(maxs);
+    free(origin);
+    free(name);
+    store_close(&s);
+    return failed ? 1 : 0;
+}
+
+/* a session, and the query its show, grep, around, count and export share */
+typedef struct {
+    store_t st;
+    asession_t s;
+    aquery_t q;
+    regex_t re;
+    int has_re;
+    unsigned char *pick;
+    int64_t last; /* the session's newest record */
+} sq_t;
+
+static void sq_open(const opts_t *o, const char *cluster, const char *addr, sq_t *x)
+{
+    char *err = NULL, *name;
+    strv_t want = {0}, nodes = {0};
+    memset(x, 0, sizeof *x);
+    store_open(&x->st, cluster, 0);
+    session_expire_note(x->st.dir);
+    name = asession_pick(x->st.dir, o->session);
+    if (asession_open(x->st.dir, name, 0, &x->s, &err) < 0)
+        die("%s%s", err, o->session ? "" : "; cnc analyse pull makes one");
+    free(name);
+    for (int i = 0; i < x->s.nseg; i++)
+        for (int b = 0; b < x->s.seg[i].nblk; b++)
+            if (x->s.seg[i].blk[b].last > x->last)
+                x->last = x->s.seg[i].blk[b].last;
+    query_opts(o, x->last, &x->q.since, &x->q.until, &x->q.min_level, &x->re, &x->has_re);
+    if (x->has_re)
+        x->q.grep = &x->re;
+    if (o->source)
+        want = strv_split(o->source, ',');
+    if (addr) {
+        int *idx = NULL, n;
+        opts_t o2 = *o;
+        char *argv2[2] = {"analyse", (char *)addr};
+        o2.args.v = argv2;
+        o2.args.n = 2;
+        n = pick_nodes(&x->st, &o2, &idx);
+        for (int i = 0; i < n; i++) {
+            node_t *nd = &x->st.c.nodes[idx[i]];
+            strv_push(&nodes, xasprintf("%s.%s[%d]", x->st.c.name, nd->group, nd->index));
+        }
+        free(idx);
+    }
+    if (want.n || addr) {
+        x->pick = xcalloc((size_t)x->s.nseg + 1, 1);
+        for (int i = 0; i < x->s.nseg; i++)
+            x->pick[i] = (!want.n || strv_find(&want, x->s.seg[i].source) >= 0) &&
+                         (!addr || strv_find(&nodes, x->s.seg[i].node) >= 0);
+        x->q.pick = x->pick;
+    }
+    strv_free(&want);
+    strv_free(&nodes);
+}
+
+static void sq_close(sq_t *x)
+{
+    if (x->has_re)
+        regfree(&x->re);
+    free(x->pick);
+    asession_close(&x->s);
+    store_close(&x->st);
+}
+
+static int sq_print(const opts_t *o, sq_t *x)
+{
+    recout_t ro = {o->json, 0};
+    char *err = NULL;
+    amerge_t *m = amerge_open(&x->s, &x->q, &err);
+    logrec_t r;
+    int seg, rc;
+    if (!m)
+        die("%s", err);
+    while ((rc = amerge_next(m, &seg, &r, &err)) == 1) {
+        segment_t *g = &x->s.seg[seg];
+        rec_print(&ro, g->node, g->host, g->service, g->source, &g->files, &r);
+    }
+    amerge_close(m);
+    rec_end(&ro);
+    if (rc < 0)
+        die("%s", err);
+    if (!x->s.nseg)
+        fprintf(stderr, "session %s is empty: cnc analyse pull fills it\n", x->s.name);
+    return 0;
+}
+
+/* show [NODES], grep RE [NODES], export [NODES] */
+static int analyse_show(const opts_t *o, const char *cluster, int argi, int json)
+{
+    sq_t x;
+    opts_t o2 = *o;
+    o2.json = json || o->json;
+    sq_open(&o2, cluster, o->args.n > argi ? o->args.v[argi] : NULL, &x);
+    sq_print(&o2, &x);
+    sq_close(&x);
+    return 0;
+}
+
+static int analyse_grep(const opts_t *o, const char *cluster)
+{
+    opts_t o2 = *o;
+    if (o->args.n < 3)
+        die("usage: cnc analyse grep RE [NODES] (an extended regular expression)");
+    o2.grep = o->args.v[2];
+    return analyse_show(&o2, cluster, 3, 0);
+}
+
+/* around TIME [SPAN] [NODES]: every host, SPAN (30s) either side */
+static int analyse_around(const opts_t *o, const char *cluster)
+{
+    sq_t x;
+    int64_t at, span = 30000;
+    int argi = 3;
+    opts_t o2 = *o;
+    if (o->args.n < 3)
+        die("usage: cnc analyse around TIME [SPAN] [NODES]   e.g. around 03:14:07.250 30s");
+    if (o->args.n > 3 && parse_dur(o->args.v[3], &span) == 0)
+        argi = 4;
+    o2.since = o2.until = NULL;
+    sq_open(&o2, cluster, o->args.n > argi ? o->args.v[argi] : NULL, &x);
+    if (when_at(o->args.v[2], x.last, &at) < 0)
+        die("%s: %s", o->args.v[2], when_help);
+    x.q.since = at - span;
+    x.q.until = at + span;
+    sq_print(o, &x);
+    sq_close(&x);
+    return 0;
+}
+
+/* count [NODES] [by host,service,source,node,level] [per 1m] */
+typedef struct {
+    char *key;
+    int64_t bucket;
+    uint64_t n;
+} cnt_t;
+
+static int cnt_cmp(const void *a, const void *b)
+{
+    const cnt_t *x = a, *y = b;
+    if (x->bucket != y->bucket)
+        return x->bucket < y->bucket ? -1 : 1;
+    if (x->n != y->n)
+        return x->n > y->n ? -1 : 1;
+    return strcmp(x->key, y->key);
+}
+
+static int analyse_count(const opts_t *o, const char *cluster)
+{
+    sq_t x;
+    strv_t by = {0};
+    const char *addr = NULL;
+    int64_t per = 0;
+    cnt_t *v = NULL;
+    int *table = NULL;
+    size_t nv = 0, tcap = 0;
+    uint64_t total = 0;
+    amerge_t *m;
+    logrec_t r;
+    int seg, rc;
+    char *err = NULL;
+
+    for (int i = 2; i < o->args.n; i++) {
+        if (!strcmp(o->args.v[i], "by") && i + 1 < o->args.n) {
+            strv_free(&by);
+            by = strv_split(o->args.v[++i], ',');
+            for (int k = 0; k < by.n; k++)
+                if (strcmp(by.v[k], "host") && strcmp(by.v[k], "service") && strcmp(by.v[k], "source") &&
+                    strcmp(by.v[k], "node") && strcmp(by.v[k], "level"))
+                    die("count by %s: host, service, source, node or level", by.v[k]);
+        } else if (!strcmp(o->args.v[i], "per") && i + 1 < o->args.n) {
+            if (parse_dur(o->args.v[++i], &per) < 0)
+                die("count per %s: a span like 30s, 1m, 1h or 1d", o->args.v[i]);
+        } else if (!addr) {
+            addr = o->args.v[i];
+        } else {
+            die("usage: cnc analyse count [NODES] [by host,service,source,node,level] [per 1m]");
+        }
+    }
+    sq_open(o, cluster, addr, &x);
+    m = amerge_open(&x.s, &x.q, &err);
+    if (!m)
+        die("%s", err);
+    while ((rc = amerge_next(m, &seg, &r, &err)) == 1) {
+        segment_t *g = &x.s.seg[seg];
+        sb_t k = {0};
+        int64_t bucket = per ? (r.ms >= 0 ? r.ms / per : (r.ms - per + 1) / per) * per : 0;
+        uint32_t h = 2166136261u;
+        size_t slot;
+        for (int i = 0; i < by.n; i++) {
+            const char *f = !strcmp(by.v[i], "host")      ? g->host
+                            : !strcmp(by.v[i], "service") ? g->service
+                            : !strcmp(by.v[i], "source")  ? g->source
+                            : !strcmp(by.v[i], "node")    ? g->node
+                                                          : log_level_name(r.level);
+            if (i)
+                sb_addc(&k, '\t');
+            sb_add(&k, f);
+        }
+        if (!k.s)
+            sb_add(&k, "");
+        for (const char *p = k.s; *p; p++)
+            h = (h ^ (uint8_t)*p) * 16777619u;
+        h ^= (uint32_t)(bucket ^ (bucket >> 32));
+        if (nv * 2 >= tcap) { /* grow and fill again */
+            tcap = tcap ? tcap * 2 : 1024;
+            free(table);
+            table = xmalloc(sizeof *table * tcap);
+            for (size_t i = 0; i < tcap; i++)
+                table[i] = -1;
+            for (size_t i = 0; i < nv; i++) {
+                uint32_t h2 = 2166136261u;
+                for (const char *p = v[i].key; *p; p++)
+                    h2 = (h2 ^ (uint8_t)*p) * 16777619u;
+                h2 ^= (uint32_t)(v[i].bucket ^ (v[i].bucket >> 32));
+                for (slot = h2 & (tcap - 1); table[slot] >= 0; slot = (slot + 1) & (tcap - 1))
+                    ;
+                table[slot] = (int)i;
+            }
+        }
+        for (slot = h & (tcap - 1); table[slot] >= 0; slot = (slot + 1) & (tcap - 1))
+            if (v[table[slot]].bucket == bucket && !strcmp(v[table[slot]].key, k.s))
+                break;
+        if (table[slot] < 0) {
+            v = xrealloc(v, sizeof *v * (nv + 1));
+            v[nv] = (cnt_t){sb_take(&k), bucket, 0};
+            table[slot] = (int)nv++;
+        }
+        v[table[slot]].n++;
+        total++;
+        sb_free(&k);
+    }
+    amerge_close(m);
+    if (rc < 0)
+        die("%s", err);
+    qsort(v, nv, sizeof *v, cnt_cmp);
+    if (o->json) {
+        sb_t js = {0};
+        for (size_t i = 0; i < nv; i++) {
+            strv_t f = strv_split(v[i].key, '\t');
+            char when[32];
+            json_sep(&js);
+            sb_addc(&js, '{');
+            if (per) {
+                sb_addf(&js, "\"ms\": %lld, \"time\": ", (long long)v[i].bucket);
+                json_str(&js, log_fmt_time(v[i].bucket, when));
+                sb_add(&js, ", ");
+            }
+            for (int k = 0, fi = 0; k < by.n; k++) {
+                json_str(&js, by.v[k]);
+                sb_add(&js, ": ");
+                json_str(&js, fi < f.n ? f.v[fi++] : "");
+                sb_add(&js, ", ");
+            }
+            sb_addf(&js, "\"count\": %llu}", (unsigned long long)v[i].n);
+            strv_free(&f);
+        }
+        json_end(&js);
+    } else {
+        if (per)
+            printf("%-23s  ", "TIME");
+        for (int k = 0; k < by.n; k++) {
+            char *u = xstrdup(by.v[k]);
+            for (char *p = u; *p; p++)
+                *p = (char)toupper((unsigned char)*p);
+            printf("%-20s ", u);
+            free(u);
+        }
+        printf("%10s\n", "COUNT");
+        for (size_t i = 0; i < nv; i++) {
+            char when[32];
+            strv_t f = strv_split(v[i].key, '\t');
+            if (per)
+                printf("%s  ", log_fmt_time(v[i].bucket, when));
+            for (int k = 0, fi = 0; k < by.n; k++)
+                printf("%-20s ", fi < f.n ? f.v[fi++] : "");
+            printf("%10llu\n", (unsigned long long)v[i].n);
+            strv_free(&f);
+        }
+        if (by.n || per)
+            printf("%s%llu records%s\n", col(C_DIM), (unsigned long long)total, col(C_RESET));
+    }
+    for (size_t i = 0; i < nv; i++)
+        free(v[i].key);
+    free(v);
+    free(table);
+    strv_free(&by);
+    sq_close(&x);
+    return 0;
+}
+
+static int analyse_list(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    asession_info_t *v;
+    char *cur;
+    int n;
+    sb_t js = {0};
+    store_open(&s, cluster, 0);
+    session_expire_note(s.dir);
+    n = asession_list(s.dir, &v);
+    cur = asession_pick(s.dir, NULL);
+    if (!o->json && !n)
+        printf("no analysis sessions: cnc analyse pull makes one\n");
+    else if (!o->json)
+        printf("  %-20s %10s %10s %5s  %-23s  %-23s  %s\n", "SESSION", "SIZE", "RECORDS", "SEGS", "FROM", "TO",
+               "LAST USED");
+    for (int i = 0; i < n; i++) {
+        char sz[16], from[32] = "-", to[32] = "-", used[32], num1[24], num2[24], num3[24], f1[32], l1[32];
+        struct tm tm;
+        time_t u = v[i].used;
+        localtime_r(&u, &tm);
+        strftime(used, sizeof used, "%Y-%m-%d %H:%M", &tm);
+        if (v[i].first)
+            log_fmt_time(v[i].first, from);
+        if (v[i].last)
+            log_fmt_time(v[i].last, to);
+        if (o->json)
+            json_obj(&js, 8, "session", v[i].name, "current", !strcmp(cur, v[i].name) ? "\001true" : "\001false",
+                     "bytes", json_num(num1, (long)v[i].size), "records", json_num(num2, (long)v[i].records),
+                     "segments", json_num(num3, v[i].segments), "first_ms",
+                     v[i].first ? (snprintf(f1, sizeof f1, "\001%lld", (long long)v[i].first), f1) : NULL, "last_ms",
+                     v[i].last ? (snprintf(l1, sizeof l1, "\001%lld", (long long)v[i].last), l1) : NULL, "used", used);
+        else
+            printf("%s %-20s %10s %10llu %5d  %-23s  %-23s  %s\n", !strcmp(cur, v[i].name) ? "*" : " ", v[i].name,
+                   fmt_size((uint64_t)v[i].size, sz), (unsigned long long)v[i].records, v[i].segments, from, to, used);
+    }
+    if (o->json)
+        json_end(&js);
+    asession_info_free(v, n);
+    free(cur);
+    store_close(&s);
+    return 0;
+}
+
+static int analyse_drop(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    char *err = NULL;
+    if (o->args.n < 3)
+        die("usage: cnc analyse drop NAME");
+    store_open(&s, cluster, 0);
+    if (asession_drop(s.dir, o->args.v[2], &err) < 0)
+        die("%s", err);
+    printf("dropped session %s\n", o->args.v[2]);
+    store_close(&s);
+    return 0;
+}
+
+static int analyse_use(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    if (o->args.n < 3)
+        die("usage: cnc analyse use NAME");
+    if (!asession_name_ok(o->args.v[2]))
+        die("%s: a session name is letters, digits, - _ and ., up to 64", o->args.v[2]);
+    store_open(&s, cluster, 0);
+    asession_set_current(s.dir, o->args.v[2]);
+    printf("using session %s\n", o->args.v[2]);
+    store_close(&s);
+    return 0;
+}
+
+/* ---- the shell ---- */
+
+static const char *analyse_words[] = {"pull",   "show",     "grep",     "around",  "count",   "export",   "list",
+                                      "drop",   "use",      "sources",  "fetch",   "help",    "exit",     "by",
+                                      "per",    "host",     "service",  "source",  "node",    "level",    "--since",
+                                      "--until", "--level", "--grep",   "--source", "-o",     "json",     "-v",
+                                      NULL};
+
+static strv_t shell_words;
+
+static char *shell_gen(const char *text, int state)
+{
+    static int i;
+    size_t n = strlen(text);
+    if (!state)
+        i = 0;
+    while (i < shell_words.n) {
+        const char *w = shell_words.v[i++];
+        if (!strncmp(w, text, n))
+            return strdup(w); /* readline frees it with free() */
+    }
+    return NULL;
+}
+
+typedef struct {
+    char *(*readline)(const char *);
+    void (*add_history)(const char *);
+    char **(*matches)(const char *, char *(*)(const char *, int));
+    char **(**attempted)(const char *, int, int);
+    int *over;
+} rl_t;
+
+static rl_t rl;
+
+static char **shell_complete(const char *text, int start, int end)
+{
+    *rl.over = 1; /* no file names */
+    return rl.matches(text, shell_gen);
+}
+
+/* readline when the system has it, loaded at run time like libsystemd */
+static int rl_load(void)
+{
+    const char *names[] = {"libreadline.so.8", "libreadline.so.7", "libreadline.so", NULL};
+    void *h = NULL;
+    for (int i = 0; names[i] && !h; i++)
+        h = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+    if (!h)
+        return -1;
+    *(void **)&rl.readline = dlsym(h, "readline");
+    *(void **)&rl.add_history = dlsym(h, "add_history");
+    *(void **)&rl.matches = dlsym(h, "rl_completion_matches");
+    rl.attempted = dlsym(h, "rl_attempted_completion_function");
+    rl.over = dlsym(h, "rl_attempted_completion_over");
+    if (!rl.readline || !rl.add_history || !rl.matches || !rl.attempted || !rl.over)
+        return -1;
+    *rl.attempted = shell_complete;
+    return 0;
+}
+
+/* words, with '' and "" quotes and \ escapes */
+static int shell_split(const char *line, strv_t *out)
+{
+    const char *p = line;
+    while (*p) {
+        sb_t w = {0};
+        char q = 0;
+        int any = 0;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (!*p || *p == '#')
+            break;
+        for (; *p && (q || (*p != ' ' && *p != '\t')); p++) {
+            if (q) {
+                if (*p == q)
+                    q = 0;
+                else if (*p == '\\' && q == '"' && p[1])
+                    sb_addc(&w, *++p);
+                else
+                    sb_addc(&w, *p);
+            } else if (*p == '\'' || *p == '"') {
+                q = *p;
+            } else if (*p == '\\' && p[1]) {
+                sb_addc(&w, *++p);
+            } else {
+                sb_addc(&w, *p);
+            }
+            any = 1;
+        }
+        if (q) {
+            sb_free(&w);
+            return -1;
+        }
+        if (any)
+            strv_push(out, w.s ? sb_take(&w) : xstrdup(""));
+    }
+    return 0;
+}
+
+static int cmd_analyse(const opts_t *o, const char *cluster);
+
+static int analyse_shell(const opts_t *o, const char *cluster)
+{
+    int tty = isatty(0) && isatty(1), have_rl = tty && rl_load() == 0, last = 0;
+    char *session = NULL;
+    store_t s;
+
+    store_open(&s, cluster, 0);
+    session_expire_note(s.dir);
+    session = asession_pick(s.dir, o->session);
+    for (int i = 0; analyse_words[i]; i++)
+        strv_push(&shell_words, xstrdup(analyse_words[i]));
+    for (int i = 0; i < s.c.ngroups; i++)
+        strv_push(&shell_words, xstrdup(s.c.groups[i].name));
+    for (int i = 0; i < s.c.nnodes; i++) {
+        kvlist_t st;
+        logsrc_t *src;
+        char *err = NULL;
+        int ns;
+        strv_push(&shell_words, xasprintf("%s[%d]", s.c.nodes[i].group, s.c.nodes[i].index));
+        if (node_state(&s.c, &s.c.nodes[i], &st, &err) < 0) {
+            free(err);
+            continue;
+        }
+        ns = logsrc_list(&st, &src);
+        for (int k = 0; k < ns; k++)
+            if (strv_find(&shell_words, src[k].name) < 0)
+                strv_push(&shell_words, xstrdup(src[k].name));
+        logsrc_free(src, ns);
+        kvlist_free(&st);
+    }
+    store_close(&s);
+    if (tty)
+        printf("cnc analyse on %s, session %s: help lists the commands, exit or ^D leaves\n", cluster, session);
+    for (;;) {
+        char *prompt = xasprintf("analyse %s> ", session), *line = NULL;
+        strv_t w = {0};
+        if (have_rl) {
+            line = rl.readline(prompt);
+        } else {
+            size_t cap = 0;
+            if (tty) {
+                fputs(prompt, stdout);
+                fflush(stdout);
+            }
+            if (getline(&line, &cap, stdin) < 0) {
+                free(line);
+                line = NULL;
+            } else {
+                line[strcspn(line, "\n")] = 0;
+            }
+        }
+        free(prompt);
+        if (!line) {
+            if (tty)
+                putchar('\n');
+            break;
+        }
+        if (have_rl && *line)
+            rl.add_history(line);
+        if (shell_split(line, &w) < 0) {
+            fprintf(stderr, "cnc: unbalanced quotes\n");
+            free(line);
+            last = 2;
+            continue;
+        }
+        free(line);
+        if (!w.n) {
+            strv_free(&w);
+            continue;
+        }
+        if (!strcmp(w.v[0], "exit") || !strcmp(w.v[0], "quit")) {
+            strv_free(&w);
+            break;
+        }
+        if (!strcmp(w.v[0], "help")) {
+            printf("pull [NODES] [--source S,...] [--since T] [--until T] [--level L] [--grep RE]\n"
+                   "show [NODES] [--source S] [--since T] [--until T] [--level L] [--grep RE] [-o json]\n"
+                   "grep RE [NODES]       around TIME [SPAN] [NODES]       export [NODES]\n"
+                   "count [NODES] [by host,service,source,node,level] [per 1m]\n"
+                   "list    use NAME    drop NAME    sources [NODES]    fetch [NODES]    exit\n");
+            strv_free(&w);
+            continue;
+        }
+        if (!strcmp(w.v[0], "use") && w.n == 2 && asession_name_ok(w.v[1])) {
+            free(session);
+            session = xstrdup(w.v[1]);
+        }
+        {
+            /* in a child, so that a command that dies leaves the shell running */
+            char **argv = xcalloc((size_t)w.n + 8, sizeof *argv);
+            int argc = 0, st = 0;
+            pid_t pid;
+            argv[argc++] = "cnc";
+            argv[argc++] = "analyse";
+            for (int i = 0; i < w.n; i++)
+                argv[argc++] = w.v[i];
+            argv[argc++] = "-s";
+            argv[argc++] = session;
+            fflush(NULL);
+            pid = fork();
+            if (pid == 0) {
+                opts_t o2;
+                signal(SIGINT, SIG_DFL);
+                parse_opts(argc, argv, &o2);
+                o2.cluster = o->cluster;
+                o2.color = o->color;
+                exit(cmd_analyse(&o2, cluster));
+            }
+            if (pid > 0) {
+                void (*old)(int) = signal(SIGINT, SIG_IGN); /* ^C stops the command, not the shell */
+                waitpid(pid, &st, 0);
+                signal(SIGINT, old);
+                last = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+            }
+            free(argv);
+        }
+        strv_free(&w);
+    }
+    strv_free(&shell_words);
+    free(session);
+    return tty ? 0 : last;
 }
 
 static int cmd_analyse(const opts_t *o, const char *cluster)
 {
     const char *sub = o->args.n >= 2 ? o->args.v[1] : "";
+    if (o->session && !asession_name_ok(o->session))
+        die("-s %s: a session name is letters, digits, - _ and ., up to 64", o->session);
+    if (!*sub)
+        return analyse_shell(o, cluster);
     if (!strcmp(sub, "sources"))
         return analyse_sources(o, cluster);
     if (!strcmp(sub, "fetch"))
         return analyse_fetch(o, cluster);
-    die("usage: cnc analyse sources|fetch [NODES] (sessions and follow come next)");
+    if (!strcmp(sub, "pull"))
+        return analyse_pull(o, cluster);
+    if (!strcmp(sub, "show"))
+        return analyse_show(o, cluster, 2, 0);
+    if (!strcmp(sub, "export"))
+        return analyse_show(o, cluster, 2, 1);
+    if (!strcmp(sub, "grep"))
+        return analyse_grep(o, cluster);
+    if (!strcmp(sub, "around"))
+        return analyse_around(o, cluster);
+    if (!strcmp(sub, "count"))
+        return analyse_count(o, cluster);
+    if (!strcmp(sub, "list"))
+        return analyse_list(o, cluster);
+    if (!strcmp(sub, "drop"))
+        return analyse_drop(o, cluster);
+    if (!strcmp(sub, "use"))
+        return analyse_use(o, cluster);
+    die("unknown analyse command '%s': pull, show, grep, around, count, export, list, use, drop, sources, fetch "
+        "(or none, for the shell)",
+        sub);
 }
 
 /* ---- backup and restore ---- */
