@@ -1028,7 +1028,7 @@ web=$!
     f set 'db.mon.check[backends].haproxy' 'app down > 0' -i >/dev/null
     f set 'db.mon.check[backends].every' 1s -i >/dev/null
     f set 'db.mon.check[bad].tcp' nohost -i >/dev/null
-    for i in $(seq 1 50); do f mon db 2>/dev/null | grep -q backends && break; sleep 0.2; done
+    for i in $(seq 1 50); do f mon db 2>/dev/null | grep -q backends && f mon db | grep -q 'bad setting' && break; sleep 0.2; done
     out=$(f mon db 2>&1)
     case $out in
     "NODE "*"farm.db[0]"*"db-1"*"down"*"crit"*"HTTP 503 in "*"expected below 400"*) ok ;;
