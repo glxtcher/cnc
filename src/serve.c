@@ -72,6 +72,7 @@ typedef struct {
  */
 static char *events_path;
 static pthread_mutex_t events_lock = PTHREAD_MUTEX_INITIALIZER;
+static int log_levels; /* stderr is a journal stream that reads "<N>" priority prefixes */
 
 static void vlog(int failed, const char *who, const char *fmt, va_list ap)
 {
@@ -86,7 +87,7 @@ static void vlog(int failed, const char *who, const char *fmt, va_list ap)
     for (char *p = line; *p; p++)
         if (*p == '\t' || *p == '\n')
             *p = ' ';
-    fprintf(stderr, "[%s] [%s] %s\n", ts, who, line);
+    fprintf(stderr, "%s[%s] [%s] %s\n", log_levels ? (failed ? "<3>" : "<6>") : "", ts, who, line);
     if (!events_path)
         return;
     pthread_mutex_lock(&events_lock);
@@ -1606,13 +1607,105 @@ static int listen_on(const char *spec, char **err, char *shown, size_t shown_n)
     return fd;
 }
 
-int serve_main(const char *store, const char *cluster, const char *listen_spec, const char *version)
+/* ---- running in the background (serve -d) ----
+ *
+ * The log that goes to stderr in the foreground goes, in the background, to
+ * the systemd journal when its stream socket takes a connection, else it is
+ * appended to /var/log/cnc.log. Either way the descriptor is put on stdout and
+ * stderr, so whatever else the process prints (die() included) lands there
+ * too. CNC_JOURNAL_SOCKET and CNC_LOG_FILE change the two paths (tests).
+ */
+static int journal_stream(const char *ident, char **where)
+{
+    const char *path = getenv("CNC_JOURNAL_SOCKET");
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    int fd;
+    char *hdr;
+    if (!path)
+        path = "/run/systemd/journal/stdout";
+    if (!*path || strlen(path) >= sizeof a.sun_path)
+        return -1;
+    strcpy(a.sun_path, path);
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) {
+        close(fd);
+        return -1;
+    }
+    shutdown(fd, SHUT_RD);
+    /* what sd_journal_stream_fd() sends: identifier, unit, priority, level
+     * prefixes on, then no forwarding to syslog, kmsg or the console */
+    hdr = xasprintf("%s\n\n6\n1\n0\n0\n0\n", ident);
+    if (write(fd, hdr, strlen(hdr)) != (ssize_t)strlen(hdr)) {
+        free(hdr);
+        close(fd);
+        return -1;
+    }
+    free(hdr);
+    *where = xstrdup("the systemd journal (journalctl -t cnc)");
+    return fd;
+}
+
+static void background(void)
+{
+    const char *file = getenv("CNC_LOG_FILE");
+    char *where = NULL;
+    int fd = journal_stream("cnc", &where), null, levels = fd >= 0;
+    pid_t pid;
+    if (fd < 0) {
+        if (!file || !*file)
+            file = "/var/log/cnc.log";
+        fd = open(file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
+        if (fd < 0)
+            die("cannot log to %s: %s", file, strerror(errno));
+        where = xstrdup(file);
+    }
+    null = open("/dev/null", O_RDWR);
+    if (null < 0)
+        die("/dev/null: %s", strerror(errno));
+    fflush(stdout);
+    fflush(stderr);
+    pid = fork();
+    if (pid < 0)
+        die("cannot fork: %s", strerror(errno));
+    if (pid > 0) {
+        printf("cnc serve: in the background, pid %ld, logging to %s\n", (long)pid, where);
+        fflush(stdout);
+        _exit(0);
+    }
+    setsid();
+    umask(022);
+    if (chdir("/") < 0) {
+        /* the paths in use are absolute; staying put only pins a mount */
+    }
+    dup2(null, 0);
+    dup2(fd, 1);
+    dup2(fd, 2);
+    if (null > 2)
+        close(null);
+    if (fd > 2)
+        close(fd);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    color_init("never"); /* stdout and stderr too */
+    log_levels = levels;
+    free(where);
+}
+
+int serve_main(const char *store, const char *cluster, const char *listen_spec, const char *version, int bg)
 {
     server_t srv = {0};
     threadpool_config_t cfg = threadpool_config_default();
     char *err = NULL, shown[96], kh[65];
     task_t *t;
 
+    if (bg) {
+        /* chdir("/") in background(): every path from here on is absolute */
+        char *abs = realpath(store, NULL);
+        if (!abs)
+            die("%s: %s", store, strerror(errno));
+        store = abs;
+    }
     srv.store = store;
     events_path = xasprintf("%s/events", store);
     srv.cluster = cluster;
@@ -1625,6 +1718,15 @@ int serve_main(const char *store, const char *cluster, const char *listen_spec, 
     srv.lfd = listen_on(listen_spec, &err, shown, sizeof shown);
     if (srv.lfd < 0)
         die("%s", err);
+    hex_encode(srv.pub, 32, kh);
+    printf("cnc serve: cluster %s on %s, controller key %.16s\n", cluster, shown, kh);
+    fflush(stdout);
+    /* forked before any thread starts, and after what can fail at the start
+     * (the key, the port) has been reported on the terminal */
+    if (bg) {
+        background();
+        logmsg("serve", "started in the background, cluster %s on %s, controller key %.16s", cluster, shown, kh);
+    }
     signal(SIGPIPE, SIG_IGN);
     if (io_reactor_start() < 0)
         die("cannot start: %s", strerror(errno));
@@ -1632,9 +1734,6 @@ int serve_main(const char *store, const char *cluster, const char *listen_spec, 
     pool = threadpool_create(&cfg);
     if (!pool)
         die("cannot start the thread pool");
-    hex_encode(srv.pub, 32, kh);
-    printf("cnc serve: cluster %s on %s, controller key %.16s\n", cluster, shown, kh);
-    fflush(stdout);
     {
         int cfd = ctl_listen(store, &err);
         task_t *ct;
