@@ -428,7 +428,12 @@ int op_apply(cluster_t *c, const op_t *o, char **err)
 
 int journal_replay(const journal_t *j, cluster_t *c, char **err)
 {
-    for (int i = 0; i < j->n; i++)
+    return journal_replay_range(j, 0, j->n, c, err);
+}
+
+int journal_replay_range(const journal_t *j, int from, int to, cluster_t *c, char **err)
+{
+    for (int i = from; i < to; i++)
         for (int k = 0; k < j->r[i].nops; k++) {
             char *e = NULL;
             if (op_apply(c, &j->r[i].ops[k], &e) < 0) {

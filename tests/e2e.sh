@@ -190,6 +190,75 @@ contains "torn record" "incomplete record" c fsck
 contains "torn record is ignored" "10.0.3.2/16" c get app[1].net.vpc.ipv4
 cp "$CNC_HOME/journal.bak" "$CNC_HOME/prod/journal"
 
+# ---- snapshots, backup and restore ----
+
+# a snapshot every 4 records here; loading replays only what came after the newest
+c list > "$CNC_HOME/list.before"
+for v in 1 2 3 4 5; do CNC_SNAPSHOT_EVERY=4 "$CNC" set app.snap.n $v -i >/dev/null; done
+CNC_SNAPSHOT_EVERY=4 "$CNC" rm app.snap.n -i >/dev/null
+[ -n "$(ls "$CNC_HOME/prod/snapshots" 2>/dev/null)" ] && ok || bad "no snapshot made"
+expect "same state from a snapshot" "$(cat "$CNC_HOME/list.before")" c list
+contains "fsck checks snapshots" "each the same as a replay to its record" c fsck
+for i in 1 2 3 4 5 6 7 8 9; do CNC_SNAPSHOT_EVERY=1 "$CNC" set app.snap.n $i -i >/dev/null; done
+expect "only the newest snapshots are kept" "3" sh -c "ls '$CNC_HOME/prod/snapshots' | wc -l | tr -d ' '"
+c rm app.snap.n -i >/dev/null
+snap=$CNC_HOME/prod/snapshots/$(ls "$CNC_HOME/prod/snapshots" | sort -n | tail -1)
+cp "$snap" "$CNC_HOME/snap.bak"
+sed -i 's/^node\tapp\t1\tapp-2/node\tapp\t1\tapp-X/' "$snap"
+contains "damaged snapshot is skipped" "is not used: its checksum" c get app[app-2].net.vpc.ipv4
+expect "damaged snapshot: state from the journal" "10.0.3.2/16" sh -c "\"$CNC\" get app[app-2].net.vpc.ipv4 2>/dev/null"
+fails "fsck finds a damaged snapshot" c fsck
+cp "$CNC_HOME/snap.bak" "$snap"
+c fsck >/dev/null && ok || bad "fsck after the snapshot came back"
+
+contains "backup" "records up to #" c backup "$CNC_HOME/prod.backup"
+expect "backup is private" "600" stat -c %a "$CNC_HOME/prod.backup"
+contains "restore dry run" "dry run" env CNC_HOME="$CNC_HOME/new" "$CNC" restore "$CNC_HOME/prod.backup"
+[ -d "$CNC_HOME/new/prod" ] && bad "restore dry run made a store" || ok
+contains "restore on a new machine" "restored prod" env CNC_HOME="$CNC_HOME/new" "$CNC" restore "$CNC_HOME/prod.backup" -i
+expect "restored state" "$(c list)" env CNC_HOME="$CNC_HOME/new" "$CNC" list
+expect "restored log" "$(c log)" env CNC_HOME="$CNC_HOME/new" "$CNC" log
+contains "restored is the default" "hash chain intact" env CNC_HOME="$CNC_HOME/new" "$CNC" fsck
+contains "restore over a store moves it aside" "it moved to" env CNC_HOME="$CNC_HOME/new" "$CNC" restore "$CNC_HOME/prod.backup" -i
+[ -n "$(ls -d "$CNC_HOME"/new/prod.before-restore-* 2>/dev/null)" ] && ok || bad "old store not kept"
+expect "backup through a pipe" "$(c list)" sh -c "\"$CNC\" backup - 2>/dev/null | CNC_HOME='$CNC_HOME/pipe' \"$CNC\" restore - -i >/dev/null && CNC_HOME='$CNC_HOME/pipe' \"$CNC\" list"
+sed 's/10.0.3.2\/16/10.0.3.66\/16/' "$CNC_HOME/prod.backup" > "$CNC_HOME/bad.backup"
+contains "a changed backup is refused" "checksum does not match" env CNC_HOME="$CNC_HOME/bad" "$CNC" restore "$CNC_HOME/bad.backup" -i
+[ -d "$CNC_HOME/bad/prod" ] && bad "a changed backup was restored" || ok
+if command -v python3 >/dev/null 2>&1; then
+    # rewritten with fresh checksums: the hash chain, or the path, still gives it away
+    cat > "$CNC_HOME/rebackup.py" <<'PYEOF'
+import hashlib, sys
+src, dst, old, new = sys.argv[1:5]
+data = open(src, 'rb').read()
+body = data[:data.rindex(b'end ')]
+out, p = [], 0
+lines = body.split(b'\n', 1)
+out.append(lines[0] + b'\n')
+rest = lines[1]
+while rest:
+    hdr, rest = rest.split(b'\n', 1)
+    f = hdr.split(b'\t')
+    size = int(f[3])
+    content, rest = rest[:size], rest[size + 1:]
+    if f[1] == b'journal':
+        content = content.replace(old.encode(), new.encode())
+    if new.startswith('path:'):
+        f[1] = new[5:].encode() if f[1] == old.encode() else f[1]
+    f[3] = str(len(content)).encode()
+    f[4] = hashlib.sha256(content).hexdigest().encode()
+    out.append(b'\t'.join(f) + b'\n' + content + b'\n')
+body = b''.join(out)
+open(dst, 'wb').write(body + b'end ' + hashlib.sha256(body).hexdigest().encode() + b'\n')
+PYEOF
+    python3 "$CNC_HOME/rebackup.py" "$CNC_HOME/prod.backup" "$CNC_HOME/bad2.backup" 10.0.3.2/16 10.0.3.66/16
+    contains "an edited journal in a backup is refused" "was changed after it was written" env CNC_HOME="$CNC_HOME/bad" "$CNC" restore "$CNC_HOME/bad2.backup" -i
+    python3 "$CNC_HOME/rebackup.py" "$CNC_HOME/prod.backup" "$CNC_HOME/bad3.backup" journal "path:../../evil"
+    contains "a path outside the store is refused" "not a file cnc keeps" env CNC_HOME="$CNC_HOME/bad" "$CNC" restore "$CNC_HOME/bad3.backup" -i
+    [ -e "$CNC_HOME/evil" ] && bad "restore wrote outside the store" || ok
+    [ -d "$CNC_HOME/bad/prod" ] && bad "a bad backup was restored" || ok
+fi
+
 # ---- completion ----
 
 expect "complete selector" "cache[0]
@@ -513,6 +582,9 @@ d run --once >/dev/null || bad "dry run revoked nothing"
 f revoke web[0] -i >/dev/null
 contains "revoked key rejected" "unknown agent key" d run --once
 contains "revoke logged" "revoked: key" f log
+contains "backup with keys" "the controller's private key" f backup "$CNC_HOME/farm.backup"
+contains "restore refused while serving" "cnc serve is running for farm" f restore "$CNC_HOME/farm.backup" -i
+contains "farm backup has the keys" "1 snapshot, the controller's keys" env CNC_HOME="$CNC_HOME/farm2" "$CNC" restore "$CNC_HOME/farm.backup"
 
 # the event log: apart from the change log
 contains "logs" "enrolled as farm.web[0]" f logs

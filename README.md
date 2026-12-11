@@ -334,6 +334,38 @@ file. Each record carries the SHA-256 of its content and of the record before
 it, so `cnc fsck` finds an edited, missing or reordered record. Every change
 records the old and the new value, which is what `cnc undo` uses.
 
+### Snapshots
+
+Every 500 records (`CNC_SNAPSHOT_EVERY`), cnc writes the groups, nodes and
+stored settings to `snapshots/<record id>`, with that record's hash and a
+checksum of its own. Loading the cluster then replays only the records after
+the newest snapshot. The newest three are kept. The journal stays the truth: a
+snapshot from another journal, or a damaged one, is skipped with a warning and
+an older one or a full replay is used. `cnc fsck` checks each snapshot against
+a full replay to its record.
+
+### Backup and restore
+
+```sh
+cnc backup /safe/prod.cnc-backup       # or: cnc backup - | gpg -e ... | ssh ...
+cnc restore /safe/prod.cnc-backup      # what it holds, and what it would do
+cnc restore /safe/prod.cnc-backup -i   # put it in place
+```
+
+A backup is one file: the journal, a snapshot at its last record, the
+controller's keys, the enrolled agents (keys, facts, last contact), what each
+node had applied with its file versions and their contents, and the event log.
+It is written with mode 600, since it holds the controller's private key.
+
+`cnc restore` checks the file's checksum and each file's, refuses any path
+that is not one cnc keeps, then checks the journal's hash chain, replays it,
+and compares the snapshot with that replay, all before it touches the store.
+An existing store is moved aside to `<cluster>.before-restore-<time>`, not
+removed. Stop `cnc serve` first: restore refuses while it runs. Since the
+controller's keys come back too, enrolled agents reconnect without enrolling
+again, once the address they were enrolled with (in each agent's `controller`
+file) reaches the new machine, for example by moving the IP or the DNS name.
+
 ## Status
 
 Done: addresses, groups, roles and nodes, inheritance, references, the plan
