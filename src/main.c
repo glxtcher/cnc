@@ -36,6 +36,9 @@ static const char *usage_text =
     "  plan [NODES]                       what apply would change on each node\n"
     "  apply [NODES] [-v]                 bring nodes to the desired state: through their agent,\n"
     "                                     or on a simulated node when none is enrolled\n"
+    "    --rolling N [--canary N] [--pause T] [--no-drain]\n"
+    "                                     N nodes at a time (the first batch --canary), drained\n"
+    "                                     from their load balancers first; stops at a failure\n"
     "  status [NODES]                     per node: last applied record, settings still to apply\n"
     "  maint NODES [--timeout T]          take nodes out of service: drained on every load balancer\n"
     "                                     front they are behind, then cnc.state = maint\n"
@@ -71,6 +74,10 @@ typedef struct {
     const char *cluster;
     const char *listen;
     const char *timeout;
+    int rolling;    /* --rolling N */
+    int canary;     /* --canary N */
+    const char *pause;
+    int no_drain;   /* --no-drain */
     strv_t args;    /* positional arguments, not owned */
 } opts_t;
 
@@ -101,6 +108,16 @@ static void parse_opts(int argc, char **argv, opts_t *o)
             o->listen = argv[++i];
         else if (!strcmp(a, "--timeout") && i + 1 < argc)
             o->timeout = argv[++i];
+        else if (!strcmp(a, "--rolling") && i + 1 < argc) {
+            if ((o->rolling = atoi(argv[++i])) < 1)
+                die("--rolling N: the number of nodes at a time, 1 or more");
+        } else if (!strcmp(a, "--canary") && i + 1 < argc) {
+            if ((o->canary = atoi(argv[++i])) < 1)
+                die("--canary N: the number of nodes in the first batch, 1 or more");
+        } else if (!strcmp(a, "--pause") && i + 1 < argc)
+            o->pause = argv[++i];
+        else if (!strcmp(a, "--no-drain"))
+            o->no_drain = 1;
         else if ((!strcmp(a, "-c") || !strcmp(a, "--cluster")) && i + 1 < argc)
             o->cluster = argv[++i];
         else if (!strcmp(a, "--"))
@@ -1088,6 +1105,8 @@ static int pick_nodes(store_t *s, const opts_t *o, int **idx)
     return n;
 }
 
+static int cmd_rolling(const opts_t *o, const char *cluster, int plan_only);
+
 static int cmd_apply(const opts_t *o, const char *cluster, int plan_only)
 {
     store_t s;
@@ -1096,6 +1115,10 @@ static int cmd_apply(const opts_t *o, const char *cluster, int plan_only)
     apply_result_t r;
     opts_t o2 = *o;
 
+    if (o->rolling || o->canary)
+        return cmd_rolling(o, cluster, plan_only);
+    if (o->pause || o->no_drain)
+        die("--pause and --no-drain go with --rolling N");
     if (plan_only)
         o2.write = 0;
     store_open(&s, cluster, o2.write);
@@ -1241,7 +1264,7 @@ static int lb_runtime(store_t *s, const lbstep_t *st, const char *act, int timeo
     int ok = 0;
 
     if (agent_key(s->dir, b->group, b->index, k) < 0) {
-        printf("  %s %s: no agent; the config alone does it\n", full, b->host);
+        printf("  %s %s: no agent, so no runtime %s of %s/%s\n", full, b->host, act, st->front, st->host);
         free(nn);
         free(full);
         return 0;
@@ -1407,6 +1430,183 @@ out:
     for (int i = 0; i < nops; i++)
         op_free(&ops[i]);
     free(ops);
+    free(idx);
+    store_close(&s);
+    return rc;
+}
+
+/* ---- rolling apply ----
+ *
+ * The nodes with something to apply go in batches: the first --canary nodes,
+ * then --rolling N at a time, with --pause T between batches. A node behind a
+ * load balancer front is drained there at runtime before its batch and made
+ * ready after it, which waits for the health check. A batch that fails stops
+ * the rollout; the nodes not reached keep their changes pending. Each batch is
+ * its own record in the log.
+ */
+static void result_merge(apply_result_t *into, apply_result_t *from)
+{
+    into->res = xrealloc(into->res, sizeof(op_t) * (size_t)(into->nres + from->nres + 1));
+    memcpy(into->res + into->nres, from->res, sizeof(op_t) * (size_t)from->nres);
+    into->nres += from->nres;
+    into->nodes_changed += from->nodes_changed;
+    into->nodes_failed += from->nodes_failed;
+    free(from->res);
+    memset(from, 0, sizeof *from);
+}
+
+static int in_maint(cluster_t *c, const node_t *nd)
+{
+    char *v = NULL, *orig = NULL, *err = NULL;
+    int r = node_value(c, nd, "cnc.state", &v, &orig, &err) == 0 && !strcmp(v, "maint");
+    free(v);
+    free(orig);
+    free(err);
+    return r;
+}
+
+static int cmd_rolling(const opts_t *o, const char *cluster, int plan_only)
+{
+    store_t s;
+    int *idx = NULL, n, *todo, nt = 0, rc = 0, pause = 0, timeout = 120, rec, nb, done = 0;
+    int write = o->write && !plan_only, per = o->rolling ? o->rolling : 1;
+    char *err = NULL;
+
+    if (o->pause && (pause = parse_secs(o->pause)) < 0)
+        die("--pause %s: seconds, or a number with s, m or h", o->pause);
+    if (o->timeout && (timeout = parse_secs(o->timeout)) < 0)
+        die("--timeout %s: seconds, or a number with s, m or h", o->timeout);
+    store_open(&s, cluster, write);
+    rec = s.j.n;
+    n = pick_nodes(&s, o, &idx);
+    todo = xcalloc((size_t)(n + 1), sizeof(int));
+    for (int i = 0; i < n; i++) {
+        int r0;
+        if (node_pending(&s.c, &s.c.nodes[idx[i]], s.dir, &r0) != 0)
+            todo[nt++] = idx[i];
+    }
+    if (!nt) {
+        printf("every node is up to date\n");
+        goto out;
+    }
+    /* batches: [canary], then per at a time */
+    {
+        int first = o->canary ? (o->canary < nt ? o->canary : nt) : (per < nt ? per : nt);
+        nb = 1 + (nt - first + per - 1) / per;
+        printf("%s %d node%s to record #%d in %d batch%s: %s%d at a time%s%s",
+               write ? "rolling apply of" : "plan: rolling apply of", nt, nt == 1 ? "" : "s", rec, nb,
+               nb == 1 ? "" : "es", o->canary ? "a canary first, then " : "", per,
+               pause ? ", pausing " : "", pause ? o->pause : "");
+        if (pause)
+            printf(" between batches\n");
+        else
+            printf("\n");
+        for (int b = 0, at = 0; b < nb; b++) {
+            int len = b == 0 ? first : (nt - at < per ? nt - at : per);
+            int *bi = todo + at;
+            lbstep_t *steps = NULL;
+            int ns = 0;
+            apply_result_t r, part;
+            apply_opts_t ao;
+
+            memset(&r, 0, sizeof r);
+            memset(&part, 0, sizeof part);
+            printf("\nbatch %d/%d%s:", b + 1, nb, b == 0 && o->canary ? " (canary)" : "");
+            for (int i = 0; i < len; i++)
+                printf(" %s", s.c.nodes[bi[i]].host);
+            printf("\n");
+            if (!o->no_drain) {
+                /* nodes already in maintenance stay out: no drain, no ready */
+                int *live = xcalloc((size_t)(len + 1), sizeof(int)), nl = 0;
+                for (int i = 0; i < len; i++)
+                    if (!in_maint(&s.c, &s.c.nodes[bi[i]]))
+                        live[nl++] = bi[i];
+                ns = lb_steps(&s.c, live, nl, &steps, &err);
+                free(live);
+                if (ns < 0)
+                    die("%s", err);
+            }
+            if (!write) {
+                for (int i = 0; i < ns; i++) {
+                    node_t *lb = &s.c.nodes[steps[i].lb];
+                    printf("  drain %s on %s.%s[%d] %s front[%s], ready after\n", steps[i].host, s.c.name,
+                           lb->group, lb->index, lb->host, steps[i].front);
+                }
+            }
+            if (write) {
+                int drained_ok = 1;
+                for (int i = 0; i < ns; i++)
+                    if (lb_runtime(&s, &steps[i], "drain", timeout, &r) < 0)
+                        drained_ok = 0;
+                if (!drained_ok) {
+                    printf("  a drain failed: this batch is not applied\n");
+                    for (int i = 0; i < ns; i++)
+                        lb_runtime(&s, &steps[i], "ready", timeout, &r);
+                    rc = 1;
+                }
+                if (!rc) {
+                    memset(&ao, 0, sizeof ao);
+                    ao.store_dir = s.dir;
+                    ao.write = 1;
+                    ao.verbose = o->verbose;
+                    ao.record = rec;
+                    apply_nodes(&s.c, bi, len, &ao, &part);
+                    result_merge(&r, &part);
+                    for (int i = 0; i < ns; i++)
+                        lb_runtime(&s, &steps[i], "ready", timeout, &r);
+                    if (r.nodes_failed)
+                        rc = 1;
+                }
+                if (r.nres) {
+                    char *msg = o->msg ? xasprintf("%s (batch %d/%d)", o->msg, b + 1, nb)
+                                       : xasprintf("rolling apply #%d, batch %d/%d", rec, b + 1, nb);
+                    int id = journal_append(s.journal_path, &s.j, author(), "apply", msg, r.res, r.nres, &err);
+                    if (id < 0)
+                        die("%s", err);
+                    printf("  wrote #%d: %d node%s changed, %d failed\n", id, r.nodes_changed,
+                           r.nodes_changed == 1 ? "" : "s", r.nodes_failed);
+                    free(msg);
+                }
+            }
+            apply_result_free(&r);
+            for (int i = 0; i < ns; i++) {
+                free(steps[i].front);
+                free(steps[i].host);
+            }
+            free(steps);
+            at += len;
+            done = at;
+            if (rc) {
+                printf("\nstopped after batch %d/%d; not started:", b + 1, nb);
+                for (int i = at; i < nt; i++)
+                    printf(" %s", s.c.nodes[todo[i]].host);
+                printf("%s\n", at < nt ? "" : " (none)");
+                break;
+            }
+            if (write && pause && b + 1 < nb) {
+                printf("  pausing %s before batch %d/%d (Ctrl-C stops here; the rest stays pending)\n", o->pause,
+                       b + 2, nb);
+                fflush(stdout);
+                sleep((unsigned)pause);
+            }
+        }
+    }
+    if (!write) {
+        apply_opts_t ao;
+        apply_result_t r;
+        memset(&ao, 0, sizeof ao);
+        ao.store_dir = s.dir;
+        ao.record = rec;
+        ao.verbose = o->verbose;
+        printf("\nthe changes:\n");
+        apply_nodes(&s.c, todo, nt, &ao, &r);
+        apply_result_free(&r);
+        printf("\ndry run: add -i to roll it out\n");
+    } else if (!rc) {
+        printf("\nrolled out to %d node%s\n", done, done == 1 ? "" : "s");
+    }
+out:
+    free(todo);
     free(idx);
     store_close(&s);
     return rc;
@@ -1741,7 +1941,7 @@ static const char *bash_completion =
     "_cnc() {\n"
     "    local cur=${COMP_WORDS[COMP_CWORD]} cmd=\"\" i\n"
     "    for ((i = 1; i < COMP_CWORD; i++)); do\n"
-    "        case ${COMP_WORDS[i]} in -c|-m|--cluster|--message|--domain|--role|--roles|--listen|--timeout) ((i++)) ;;\n"
+    "        case ${COMP_WORDS[i]} in -c|-m|--cluster|--message|--domain|--role|--roles|--listen|--timeout|--rolling|--canary|--pause) ((i++)) ;;\n"
     "            -*) ;; *) cmd=${COMP_WORDS[i]}; break ;; esac\n"
     "    done\n"
     "    if [[ -z $cmd ]]; then\n"
@@ -1749,7 +1949,7 @@ static const char *bash_completion =
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
-    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen --timeout' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen --timeout --rolling --canary --pause --no-drain' -- \"$cur\"))\n"
     "        return ;; esac\n"
     "    case $cmd in\n"
     "        set|rm|get|list|log|plan|apply|status|maint|ready|revoke|agents)\n"

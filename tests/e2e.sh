@@ -280,7 +280,7 @@ vm.swappiness = 10" cat "$sim/app.1/etc/sysctl.d/90-cnc.conf"
     case $out in *"front[web].server[app-2]: 10.0.3.2:80 check -> 10.0.3.2:80 check disabled"*"(no agent: config only)"*) ok ;;
         *) bad "maint dry run"; echo "$out" >&2 ;; esac
     case $(cat "$hcfg") in *disabled*) bad "maint dry run wrote the config" ;; *) ok ;; esac
-    contains "maint" "no agent; the config alone does it" l maint app[1] -i
+    contains "maint" "no agent, so no runtime drain of web/app-2" l maint app[1] -i
     contains "disabled in config" "server app-2 10.0.3.2:80 check disabled" cat "$hcfg"
     contains "status shows maintenance" "in maintenance" l status app[1]
     contains "maint applies only the front" "1 setting" l status lb
@@ -473,6 +473,33 @@ set server web/web-1 state maint" cat "$CNC_HOME/haproxy.log"
     contains "ready at runtime" "set server web/web-1 state ready" cat "$CNC_HOME/haproxy.log"
     contains "enabled on the node" "server web-1 10.0.5.1:8080 check
     server web-2" cat "$node/etc/haproxy/haproxy.cfg"
+
+    # rolling apply: drained before its batch, ready after; a node in maintenance stays out
+    f set web.net.vpc.dev ens19 -i >/dev/null
+    f set web.sysctl.vm.swappiness 3 -i >/dev/null
+    out=$(f apply web --rolling 1 --canary 1 2>&1)
+    case $out in *"batch 1/2 (canary): web-1"*"drain web-1 on farm.db[0] db-1 front[web], ready after"*"batch 2/2: web-2"*"dry run"*) ok ;;
+        *) bad "rolling dry run"; echo "$out" >&2 ;; esac
+    case $out in *"drain web-2"*) bad "rolling drains a node in maintenance"; echo "$out" >&2 ;; *) ok ;; esac
+    : > "$CNC_HOME/haproxy.log"
+    out=$(f apply web --rolling 1 --pause 1 -i 2>&1)
+    case $out in *"batch 1/2: web-1"*"drain web/web-1"*"ready web/web-1"*"ready, UP"*"pausing 1 before batch 2/2"*"batch 2/2: web-2"*"rolled out to 2 nodes"*) ok ;;
+        *) bad "rolling apply"; echo "$out" >&2 ;; esac
+    expect "rolling runtime commands" "set server web/web-1 state drain
+show stat
+set server web/web-1 state maint
+set server web/web-1 state ready
+show stat" cat "$CNC_HOME/haproxy.log"
+    contains "rolling batches in log" "rolling apply #" f log
+    contains "rolled out" "vm.swappiness = 3" cat "$CNC_HOME/farm/sim/web.1/etc/sysctl.d/90-cnc.conf"
+    f rm web.net.vpc.dev -i >/dev/null
+    f set web.sysctl.vm.swappiness 4 -i >/dev/null
+    out=$(f apply web --rolling 1 -i 2>&1)
+    case $out in *"stopped after batch 1/2; not started: web-2"*) ok ;; *) bad "rolling stops"; echo "$out" >&2 ;; esac
+    contains "not started stays pending" "vm.swappiness = 3" cat "$CNC_HOME/farm/sim/web.1/etc/sysctl.d/90-cnc.conf"
+    fails "rolling failure exits non-zero" f apply web --rolling 1 -i
+    fails "pause without rolling" f apply web --pause 1m
+
     kill $hap 2>/dev/null
     wait $hap 2>/dev/null
     hap=
