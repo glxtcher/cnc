@@ -4085,7 +4085,9 @@ static int cmd_analyse(const opts_t *o, const char *cluster);
 static int analyse_shell(const opts_t *o, const char *cluster)
 {
     int tty = isatty(0) && isatty(1), have_rl = tty && rl_load() == 0, last = 0;
-    char *session = NULL;
+    /* static: a command's child ends with exit(), and what it shares with the shell is still reachable */
+    static char *session;
+    static strv_t w;
     store_t s;
 
     store_open(&s, cluster, 0);
@@ -4117,7 +4119,7 @@ static int analyse_shell(const opts_t *o, const char *cluster)
         printf("cnc analyse on %s, session %s: help lists the commands, exit or ^D leaves\n", cluster, session);
     for (;;) {
         char *prompt = xasprintf("analyse %s> ", session), *line = NULL;
-        strv_t w = {0};
+        memset(&w, 0, sizeof w);
         if (have_rl) {
             line = rl.readline(prompt);
         } else {
@@ -4172,15 +4174,23 @@ static int analyse_shell(const opts_t *o, const char *cluster)
         }
         {
             /* in a child, so that a command that dies leaves the shell running */
-            char **argv = xcalloc((size_t)w.n + 8, sizeof *argv);
+            /* on the stack: the child ends with exit(), and nothing of it may look leaked */
+            char *argv[136];
             int argc = 0, st = 0;
             pid_t pid;
+            if (w.n > 128) {
+                fprintf(stderr, "cnc: more than 128 words\n");
+                strv_free(&w);
+                last = 2;
+                continue;
+            }
             argv[argc++] = "cnc";
             argv[argc++] = "analyse";
             for (int i = 0; i < w.n; i++)
                 argv[argc++] = w.v[i];
             argv[argc++] = "-s";
             argv[argc++] = session;
+            argv[argc] = NULL;
             fflush(NULL);
             pid = fork();
             if (pid == 0) {
@@ -4197,7 +4207,6 @@ static int analyse_shell(const opts_t *o, const char *cluster)
                 signal(SIGINT, old);
                 last = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
             }
-            free(argv);
         }
         strv_free(&w);
     }
