@@ -331,6 +331,47 @@ contains "complete mon field" "prod.mon.check[root].disk" c complete 'prod.mon.c
 contains "complete with cluster" "prod.search[master]" c complete prod.sea
 contains "bash script" "complete -F _cnc cnc" c --bash-completion
 
+# the bash script itself: bc WORD... runs _cnc as bash would with the cursor on the
+# last word; timeout is a no-op here so a slow sanitizer build still answers
+cnc_dir=$(cd "$(dirname "$CNC")" && pwd)
+bc() {
+    PATH=$cnc_dir:$PATH bash -c 'source <(cnc --bash-completion)
+        timeout() { shift; "$@"; }; compopt() { :; }
+        COMP_WORDS=(cnc "$@"); COMP_CWORD=$#; _cnc; printf "%s\n" "${COMPREPLY[@]}"' cnc "$@"
+}
+# every command in cnc --help, by its whole name and by its first two letters
+for w in $(c --help | sed -n 's/^  \([a-z][a-z]*\) .*/\1/p' | sort -u); do
+    contains "bash: command $w" "$w" bc ""
+    contains "bash: command $w from ${w%"${w#??}"}" "$w" bc "${w%"${w#??}"}"
+done
+expect "bash: gr" "group" bc gr
+for sw in "group add" "node add" "drift adopt" "drift revert" "mon test" "secret set" "secret list" "secret rm" \
+    "analyse sources" "analyse fetch" "analyse pull" "analyse follow" "analyse show" "analyse export" \
+    "analyse grep" "analyse around" "analyse count" "analyse list" "analyse use" "analyse drop" "analyze pull"; do
+    cmd=${sw% *} w=${sw#* }
+    contains "bash: $sw" "$w" bc "$cmd" "${w%"${w#?}"}"
+done
+expect "bash: group a" "add" bc group a
+contains "bash: node add GROUP" "cache[0]" bc node add cach
+contains "bash: address" "app[0].net." bc get 'app[0].n'
+contains "bash: address after -o json" "app[0].net." bc -o json get 'app[0].n'
+contains "bash: address after -c" "cache[0]" bc -c prod get 'cache['
+contains "bash: drift adopt NODE" "cache[0]" bc drift adopt 'cache['
+contains "bash: mon test NOTIFY NODES" "cache[0]" bc mon test ops 'cache['
+contains "bash: analyse fetch NODES" "cache[0]" bc analyse fetch 'cache['
+expect "bash: no address for a value" "" bc set 'app.x' ''
+expect "bash: no address for mon test NOTIFY" "" bc mon test ''
+contains "bash: cluster for use" "prod" bc use pr
+contains "bash: cluster for -c" "prod" bc -c pr
+expect "bash: -o values" "json
+text" bc get -o ''
+contains "bash: option" "--origin" bc get --or
+expect "bash: --color=" "always
+never
+auto" bc get --color = ''
+expect "bash: --color=a" "always
+auto" bc get --color = a
+
 # ---- cnc use ----
 
 c init test >/dev/null
