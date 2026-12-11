@@ -628,6 +628,21 @@ contains "agent completion" "web[0]" d complete 'web['
 contains "agent completion paths" "web[0].app." d complete 'web[0].a'
 bash -n -c "$(d --bash-completion)" 2>/dev/null && ok || bad "cncd bash completion parses"
 
+# cncd run -d: in the background, its lines to the journal or a file (no journal here)
+out=$(CNC_JOURNAL_SOCKET= CNC_LOG_FILE="$CNC_HOME/cncd.log" d run -d 2>&1)
+bgagent=$(printf '%s\n' "$out" | sed -n 's/^cncd: in the background, pid \([0-9]*\),.*/\1/p')
+contains "cncd run -d output" "logging to $CNC_HOME/cncd.log" echo "$out"
+if [ -n "$bgagent" ]; then
+    for i in $(seq 1 50); do grep -q "connected to" "$CNC_HOME/cncd.log" 2>/dev/null && break; sleep 0.1; done
+    contains "cncd run -d log" "cncd: started in the background" cat "$CNC_HOME/cncd.log"
+    contains "cncd run -d connects" "cncd: connected to $ctl as web[0]" cat "$CNC_HOME/cncd.log"
+    kill "$bgagent" 2>/dev/null
+    for i in $(seq 1 50); do kill -0 "$bgagent" 2>/dev/null || break; sleep 0.1; done
+else
+    bad "cncd run -d printed no pid"
+fi
+fails "cncd run -d --once" d run -d --once
+
 # keys: one the controller never saw, a controller that is not ours, a revoked one
 mkdir -p "$CNC_HOME/stranger"
 cp "$CNC_HOME/agent/controller" "$CNC_HOME/stranger/controller"

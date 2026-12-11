@@ -123,7 +123,7 @@ cnc enroll app app-4 --role slave -i            # adds the node if it is new, pr
 
 # on app-4
 cncd enroll 10.0.0.1:7531 3f9a...               # binds this node's key to app[3]
-cncd run                                        # stays connected; reports facts
+cncd run -d                                     # stays connected, in the background; reports facts
 cncd get app[master].net.vpc.addr               # any value, resolved by the controller
 source <(cncd --bash-completion)                # completion on the node, from the controller
 ```
@@ -161,7 +161,8 @@ the agent its work over `$CNC_HOME/<cluster>/serve.sock`.
 `cnc serve` logs one line per event, `[time] [who] what`, to stderr. With
 `-d` it forks into the background once its port is open, and the same lines
 (no colors) go to the systemd journal when there is one (`journalctl -t cnc`,
-failures at priority err), else they are appended to `/var/log/cnc.log`.
+failures at priority err), else they are appended to `/var/log/cnc.log`. `cncd run -d` does the same with
+its own lines: the journal as `cncd`, else `/var/log/cncd.log`.
 
 `cnc serve` runs one libtp task per connection on a few threads. A task
 waiting on its socket is suspended and its thread runs other tasks, so idle
