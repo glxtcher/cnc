@@ -6,6 +6,8 @@
 #include "gz.h"
 #include "logparse.h"
 #include "logwire.h"
+#include "http.h"
+#include "mon.h"
 #include "session.h"
 #include "apply.h"
 #include "resolve.h"
@@ -759,6 +761,169 @@ static void test_session(void)
     rmtree(store);
 }
 
+static void kv_add(kvlist_t *l, const char *path, const char *value)
+{
+    l->v = xrealloc(l->v, sizeof(kv_t) * (size_t)(l->n + 1));
+    l->v[l->n].path = xstrdup(path);
+    l->v[l->n].value = xstrdup(value);
+    l->v[l->n].origin = xstrdup("group web");
+    l->n++;
+}
+
+static void test_mon(void)
+{
+    kvlist_t kv = {0};
+    strv_t bad = {0};
+    moncheck_t *v = NULL, *d = NULL, k = {0};
+    tlv_t t = {0};
+    double x;
+    char *be = NULL;
+    int n, at;
+
+    CHECK(mon_dur_ms("30s") == 30000 && mon_dur_ms("2m") == 120000 && mon_dur_ms("500ms") == 500);
+    CHECK(mon_dur_ms("5") == 5000 && mon_dur_ms("1h") == 3600000);
+    CHECK(mon_dur_ms("") < 0 && mon_dur_ms("x") < 0 && mon_dur_ms("-1s") < 0 && mon_dur_ms("3d") < 0);
+    CHECK(mon_threshold("disk", "80%", &x) == 0 && x == 80);
+    CHECK(mon_threshold("load", "2.5", &x) == 0 && x == 2.5);
+    CHECK(mon_threshold("load", "2%", &x) < 0);
+    CHECK(mon_threshold("http", "2s", &x) == 0 && x == 2000);
+    CHECK(mon_threshold("http", "250", &x) == 0 && x == 250);
+    CHECK(mon_threshold("tcp", "fast", &x) < 0);
+
+    k.kind = "disk";
+    k.warn = "80%";
+    k.crit = "90%";
+    CHECK(mon_grade(&k, 79.9) == MON_OK && mon_grade(&k, 80) == MON_WARN && mon_grade(&k, 95) == MON_CRIT);
+    k.warn = "";
+    CHECK(mon_grade(&k, 85) == MON_OK);
+
+    CHECK(mon_expect_ok("", 200) && mon_expect_ok("", 302) && !mon_expect_ok("", 404));
+    CHECK(mon_expect_ok("200", 200) && !mon_expect_ok("200", 201));
+    CHECK(mon_expect_ok("2xx", 204) && !mon_expect_ok("2xx", 301));
+    CHECK(mon_expect_ok("200-399", 302) && mon_expect_ok("200, 404", 404) && !mon_expect_ok("200,204", 500));
+
+    CHECK(mon_haproxy_parse("down > 0", &be, &at) == 0 && !be && at == 1);
+    CHECK(mon_haproxy_parse("app down >= 2", &be, &at) == 0 && be && !strcmp(be, "app") && at == 2);
+    free(be);
+    CHECK(mon_haproxy_parse("down", &be, &at) < 0);
+    CHECK(mon_haproxy_parse("down < 3", &be, &at) < 0);
+    CHECK(mon_haproxy_parse("down > 1 x", &be, &at) < 0);
+
+    CHECK_STR(mon_state_name(MON_WARN), "warn");
+    CHECK(mon_state_parse("crit") == MON_CRIT && mon_state_parse("bad") < 0);
+
+    /* settings: sorted by path, as node_state gives them */
+    kv_add(&kv, "mon.check[a-tls].http", "https://example.com/");
+    kv_add(&kv, "mon.check[health].every", "30s");
+    kv_add(&kv, "mon.check[health].expect", "2xx");
+    kv_add(&kv, "mon.check[health].http", "http://127.0.0.1/health");
+    kv_add(&kv, "mon.check[health].warn", "500ms");
+    kv_add(&kv, "mon.check[node-silent].cmd", "true");
+    kv_add(&kv, "mon.check[raid].cmd", "/usr/lib/check_raid");
+    kv_add(&kv, "mon.check[raid].warn", "1");
+    kv_add(&kv, "mon.check[root].disk", "/");
+    kv_add(&kv, "mon.check[two].disk", "/");
+    kv_add(&kv, "mon.check[two].mem", "yes");
+    kv_add(&kv, "mon.check[x].every", "0.1s");
+    kv_add(&kv, "mon.check[x].load", "1m");
+    kv_add(&kv, "nginx.worker_processes", "4");
+    n = mon_checks(&kv, &v, &bad);
+    CHECK(n == 2);
+    CHECK(n == 2 && !strcmp(v[0].name, "health") && v[0].every_ms == 30000 && v[0].timeout_ms == MON_TIMEOUT_MS &&
+          !strcmp(v[0].warn, "500ms") && !strcmp(v[0].crit, "") && !strcmp(v[0].expect, "2xx"));
+    CHECK(n == 2 && !strcmp(v[1].name, "root") && !strcmp(v[1].warn, "80%") && !strcmp(v[1].crit, "90%"));
+    CHECK(bad.n == 5);
+    if (bad.n == 5) {
+        CHECK(!strncmp(bad.v[0], "a-tls\thttp checks do not speak TLS", 34));
+        CHECK(!strncmp(bad.v[1], "node-silent\t", 12));
+        CHECK(!strncmp(bad.v[2], "raid\tcmd takes no warn or crit", 30));
+        CHECK(!strncmp(bad.v[3], "two\tboth disk and mem", 21));
+        CHECK(!strncmp(bad.v[4], "x\tevery = 0.1s", 14));
+    }
+
+    mon_checks_encode(v, n, &t);
+    CHECK(mon_checks_decode(t.buf, t.len, &d) == 2);
+    CHECK(d && mon_check_eq(&v[0], &d[0]) && mon_check_eq(&v[1], &d[1]) && !mon_check_eq(&v[0], &d[1]));
+    mon_checks_free(d, 2);
+    free(d);
+    mon_checks_free(v, n);
+    free(v);
+    tlv_free(&t);
+    strv_free(&bad);
+    kvlist_free(&kv);
+
+    {
+        char tmpl[] = "/tmp/cnc-unit-XXXXXX", *dir = mkdtemp(tmpl), *p;
+        monstate_t w[2] = {{"web[0]", "root", "91%\tused", MON_CRIT, 1000, 2000, MON_AGENT},
+                           {"web[1]", "skew", "", MON_OK, 3, 4, MON_SERVE}}, *r = NULL;
+        int nr = -1;
+        CHECK(dir != NULL);
+        if (!dir)
+            return;
+        p = xasprintf("%s/state", dir);
+        CHECK(mon_state_read(p, &r, &nr) == 0 && nr == 0);
+        CHECK(mon_state_write(p, w, 2) == 0);
+        CHECK(mon_state_read(p, &r, &nr) == 0 && nr == 2);
+        CHECK(nr == 2 && !strcmp(r[0].value, "91% used") && r[0].state == MON_CRIT && r[0].since == 1000 &&
+              r[0].checked == 2000 && !strcmp(r[1].check, "skew") && !strcmp(r[1].value, ""));
+        mon_state_free(r, nr);
+        unlink(p);
+        rmdir(dir);
+        free(p);
+    }
+}
+
+static void test_http(void)
+{
+    char *host, *port, *path, *err = NULL;
+    http_resp_t r;
+    const char *raw;
+
+    CHECK(http_parse_url("http://example.com", &host, &port, &path, &err) == 0);
+    CHECK_STR(host, "example.com");
+    CHECK_STR(port, "80");
+    CHECK_STR(path, "/");
+    free(host), free(port), free(path);
+    CHECK(http_parse_url("http://[::1]:8080/a/b?c=d#frag", &host, &port, &path, &err) == 0);
+    CHECK_STR(host, "::1");
+    CHECK_STR(port, "8080");
+    CHECK_STR(path, "/a/b?c=d");
+    free(host), free(port), free(path);
+    CHECK(http_parse_url("http://h?x=1", &host, &port, &path, &err) == 0);
+    CHECK_STR(path, "/?x=1");
+    free(host), free(port), free(path);
+    CHECK(http_parse_url("https://h/", &host, &port, &path, &err) < 0);
+    free(err);
+    CHECK(http_parse_url("http://u:p@h/", &host, &port, &path, &err) < 0);
+    free(err);
+    CHECK(http_parse_url("http://h:99999999/", &host, &port, &path, &err) < 0);
+    free(err);
+    CHECK(http_parse_url("http://h/a b", &host, &port, &path, &err) < 0);
+    free(err);
+    err = NULL;
+
+    raw = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX: y\r\n\r\nhello, and more";
+    CHECK(http_parse_response(raw, strlen(raw), &r, &err) == 0 && r.status == 200 && r.len == 5 &&
+          !strcmp(r.body, "hello"));
+    http_resp_free(&r);
+    raw = "HTTP/1.1 201 Created\r\ntransfer-encoding: chunked\r\n\r\n4\r\nWiki\r\n5;x=y\r\npedia\r\n0\r\n\r\n";
+    CHECK(http_parse_response(raw, strlen(raw), &r, &err) == 0 && r.status == 201 && !strcmp(r.body, "Wikipedia"));
+    http_resp_free(&r);
+    raw = "HTTP/1.0 503 Service Unavailable\r\n\r\ndown";
+    CHECK(http_parse_response(raw, strlen(raw), &r, &err) == 0 && r.status == 503 && !strcmp(r.body, "down"));
+    http_resp_free(&r);
+    raw = "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort";
+    CHECK(http_parse_response(raw, strlen(raw), &r, &err) < 0);
+    free(err);
+    raw = "SSH-2.0-OpenSSH\r\n\r\n";
+    CHECK(http_parse_response(raw, strlen(raw), &r, &err) < 0);
+    free(err);
+    err = NULL;
+    CHECK(http_request("GET", "http://127.0.0.1:1/", NULL, NULL, 0, 2000, &r, &err) < 0 && err &&
+          strstr(err, "cannot connect"));
+    free(err);
+}
+
 int main(void)
 {
     test_sha256();
@@ -773,6 +938,8 @@ int main(void)
     test_logparse();
     test_logwire();
     test_session();
+    test_mon();
+    test_http();
     printf("unit: %d checks, %d failed\n", runs, fails);
     return fails ? 1 : 0;
 }

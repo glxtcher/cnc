@@ -15,6 +15,8 @@
 #include "ctl.h"
 #include "io.h"
 #include "journal.h"
+#include "mon.h"
+#include "resolve.h"
 #include "snapshot.h"
 #include "../vendor/libtp/tp.h"
 #include "../vendor/monocypher/monocypher.h"
@@ -381,6 +383,9 @@ typedef struct session {
     task_mutex lock; /* pend, closed */
     pending_t *pend;
     int closed;
+    int checks;      /* the agent runs checks */
+    uint8_t *sent;   /* the CHECKS it has */
+    size_t sent_len;
     int refs;        /* under reg_lock */
 } session_t;
 
@@ -524,6 +529,445 @@ static void session_end(session_t *s)
     }
 }
 
+/* ---- monitoring: what each node's checks say, and what only the controller can see ----
+ *
+ * Agents report their checks (CHECK); the controller adds node-silent and skew,
+ * and a warn for a check whose settings are bad. Every change of state goes to
+ * the event log. The table is kept in $store/alerts/state, so "cnc mon" reads it
+ * and a restarted server keeps each state's since.
+ */
+typedef struct {
+    char *node, *host;
+    int enrolled;
+    tlv_t checks;     /* the CHECKS body for it */
+    strv_t names;     /* its checks' names */
+    strv_t bad;       /* "NAME\tWHY" */
+    int64_t contact;  /* the last message from its agent, or when we started */
+    int online, caps;
+} mnode_t;
+
+static task_mutex mon_lock = TP_MUTEX_INIT;
+static monstate_t *ments;
+static int nments, mon_dirty, mon_changed;
+static mnode_t *mnodes;
+static int nmnodes, mon_loaded;
+static struct stat mon_jst;
+static char *mon_path;
+
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int64_t env_ms(const char *name, int64_t def)
+{
+    const char *e = getenv(name);
+    return e && atoll(e) > 0 ? atoll(e) : def;
+}
+
+static mnode_t *mnode_find(const char *name)
+{
+    for (int i = 0; i < nmnodes; i++)
+        if (!strcmp(mnodes[i].node, name))
+            return &mnodes[i];
+    return NULL;
+}
+
+static monstate_t *ment_find(const char *node, const char *check)
+{
+    for (int i = 0; i < nments; i++)
+        if (!strcmp(ments[i].node, node) && !strcmp(ments[i].check, check))
+            return &ments[i];
+    return NULL;
+}
+
+/* under mon_lock */
+static void ment_set(const char *node, const char *check, int state, const char *value, int64_t since,
+                     int64_t checked, int owner)
+{
+    monstate_t *e = ment_find(node, check);
+    if (!e) {
+        ments = xrealloc(ments, sizeof(monstate_t) * (size_t)(nments + 1));
+        e = &ments[nments++];
+        *e = (monstate_t){xstrdup(node), xstrdup(check), xstrdup(value), state, since, checked, owner};
+        if (state != MON_OK)
+            logfail(node, "check %s: %s (%s)", check, mon_state_name(state), value);
+        mon_dirty = mon_changed = 1;
+        return;
+    }
+    if (e->state != state) {
+        if (state == MON_OK)
+            logmsg(node, "check %s: %s -> ok (%s)", check, mon_state_name(e->state), value);
+        else
+            logfail(node, "check %s: %s -> %s (%s)", check, mon_state_name(e->state), mon_state_name(state), value);
+        e->state = state;
+        e->since = since;
+        mon_changed = 1;
+    }
+    if (strcmp(e->value, value)) {
+        free(e->value);
+        e->value = xstrdup(value);
+    }
+    e->checked = checked;
+    e->owner = owner;
+    mon_dirty = 1;
+}
+
+static void ment_drop(int i)
+{
+    free(ments[i].node);
+    free(ments[i].check);
+    free(ments[i].value);
+    ments[i] = ments[--nments];
+    mon_dirty = 1;
+}
+
+static int ment_cmp(const void *a, const void *b)
+{
+    const monstate_t *x = a, *y = b;
+    int c = strcmp(x->node, y->node);
+    return c ? c : strcmp(x->check, y->check);
+}
+
+/* writes the table when it changed; under mon_lock */
+static void mon_flush(void)
+{
+    if (!mon_dirty || !mon_path)
+        return;
+    qsort(ments, (size_t)nments, sizeof(monstate_t), ment_cmp);
+    if (mon_state_write(mon_path, ments, nments) < 0)
+        logfail("mon", "cannot write %s: %s", mon_path, strerror(errno));
+    mon_dirty = mon_changed = 0;
+}
+
+static int controller_check(const char *check)
+{
+    return !strcmp(check, "node-silent") || !strcmp(check, "skew");
+}
+
+static void mnodes_free(mnode_t *v, int n)
+{
+    for (int i = 0; i < n; i++) {
+        free(v[i].node);
+        free(v[i].host);
+        tlv_free(&v[i].checks);
+        strv_free(&v[i].names);
+        strv_free(&v[i].bad);
+    }
+    free(v);
+}
+
+/* the nodes and their checks again, when the journal changed */
+static void mon_reload(server_t *srv)
+{
+    char *jp = xasprintf("%s/journal", srv->store), *err = NULL;
+    struct stat st;
+    cluster_t cs;
+    mnode_t *nv;
+    int nn, same;
+
+    if (stat(jp, &st) < 0)
+        memset(&st, 0, sizeof st);
+    free(jp);
+    task_mutex_lock(&mon_lock);
+    same = mon_loaded && st.st_ino == mon_jst.st_ino && st.st_size == mon_jst.st_size &&
+           st.st_mtim.tv_sec == mon_jst.st_mtim.tv_sec && st.st_mtim.tv_nsec == mon_jst.st_mtim.tv_nsec;
+    task_mutex_unlock(&mon_lock);
+    if (same)
+        return;
+    if (load_cluster(srv, &cs, &err) < 0) {
+        logfail("mon", "cannot load the cluster: %s", err);
+        free(err);
+        cluster_free(&cs);
+        return;
+    }
+    nn = cs.nnodes;
+    nv = xcalloc((size_t)(nn ? nn : 1), sizeof(mnode_t));
+    for (int i = 0; i < nn; i++) {
+        node_t *nd = &cs.nodes[i];
+        uint8_t k[32];
+        kvlist_t kv = {0};
+        moncheck_t *defs = NULL;
+        int nd_ = 0;
+        nv[i].node = node_name(nd);
+        nv[i].host = xstrdup(nd->host);
+        nv[i].enrolled = agent_key(srv->store, nd->group, nd->index, k) == 0;
+        if (node_state(&cs, nd, &kv, &err) < 0) {
+            strv_push(&nv[i].bad, xasprintf("settings\t%s", err));
+            free(err);
+            err = NULL;
+        } else {
+            nd_ = mon_checks(&kv, &defs, &nv[i].bad);
+            mon_checks_encode(defs, nd_, &nv[i].checks);
+            for (int j = 0; j < nd_; j++)
+                strv_push(&nv[i].names, xstrdup(defs[j].name));
+            mon_checks_free(defs, nd_);
+            free(defs);
+        }
+        for (int j = 0; j < nv[i].bad.n; j++) { /* a bad check is still one of its checks */
+            char *tab = strchr(nv[i].bad.v[j], '\t');
+            strv_push(&nv[i].names, xstrndup(nv[i].bad.v[j], tab ? (size_t)(tab - nv[i].bad.v[j]) : 0));
+        }
+        kvlist_free(&kv);
+    }
+    cluster_free(&cs);
+
+    task_mutex_lock(&mon_lock);
+    {
+        int64_t now = now_ms();
+        for (int i = 0; i < nn; i++) {
+            mnode_t *old = mnode_find(nv[i].node);
+            nv[i].contact = old ? old->contact : now;
+            nv[i].online = old ? old->online : 0;
+            nv[i].caps = old ? old->caps : 0;
+        }
+        mnodes_free(mnodes, nmnodes);
+        mnodes = nv;
+        nmnodes = nn;
+        mon_jst = st;
+        mon_loaded = 1;
+        /* gone nodes, revoked agents, removed checks; bad settings again */
+        for (int i = 0; i < nments;) {
+            mnode_t *m = mnode_find(ments[i].node);
+            int keep = m && m->enrolled && (controller_check(ments[i].check) || strv_find(&m->names, ments[i].check) >= 0);
+            if (keep && ments[i].owner == MON_SERVE && !controller_check(ments[i].check)) {
+                keep = 0;
+                for (int j = 0; j < m->bad.n; j++) {
+                    size_t l = strlen(ments[i].check);
+                    if (!strncmp(m->bad.v[j], ments[i].check, l) && m->bad.v[j][l] == '\t')
+                        keep = 1;
+                }
+            }
+            if (keep)
+                i++;
+            else
+                ment_drop(i);
+        }
+        for (int i = 0; i < nn; i++) {
+            if (!nv[i].enrolled)
+                continue;
+            for (int j = 0; j < nv[i].bad.n; j++) {
+                char *name = xstrdup(nv[i].bad.v[j]), *tab = strchr(name, '\t'), *why;
+                if (!tab) {
+                    free(name);
+                    continue;
+                }
+                *tab = 0;
+                why = xasprintf("bad setting: %s", tab + 1);
+                {
+                    monstate_t *e = ment_find(nv[i].node, name);
+                    ment_set(nv[i].node, name, MON_WARN, why, e && e->state == MON_WARN ? e->since : now, now, MON_SERVE);
+                }
+                free(why);
+                free(name);
+            }
+        }
+        mon_flush();
+    }
+    task_mutex_unlock(&mon_lock);
+}
+
+/* sends the node's checks to its agent, when they are not what it has */
+static void mon_push(session_t *s)
+{
+    char *name = xasprintf("%s[%d]", s->group, s->index);
+    uint8_t *body = NULL;
+    size_t len = 0;
+    int send = 0;
+    mnode_t *m;
+
+    task_mutex_lock(&mon_lock);
+    m = mnode_find(name);
+    if (m) {
+        len = m->checks.len;
+        body = xmalloc(len + 1);
+        if (len)
+            memcpy(body, m->checks.buf, len);
+    }
+    task_mutex_unlock(&mon_lock);
+    free(name);
+    if (!body)
+        return;
+    task_mutex_lock(&s->lock);
+    if (!s->closed && s->checks && (!s->sent || s->sent_len != len || memcmp(s->sent, body, len))) {
+        free(s->sent);
+        s->sent = xmalloc(len + 1);
+        memcpy(s->sent, body, len);
+        s->sent_len = len;
+        send = 1;
+    }
+    task_mutex_unlock(&s->lock);
+    if (send)
+        conn_send(s->c, MSG_CHECKS, 0, body, len);
+    free(body);
+}
+
+/* a node's clock against ours; under mon_lock */
+static void mon_skew(const char *node, int64_t clock)
+{
+    int64_t now = now_ms(), d = clock - now;
+    monstate_t *e = ment_find(node, "skew");
+    int st = (d > MON_SKEW_MS || d < -MON_SKEW_MS) ? MON_WARN : MON_OK;
+    char v[96];
+    if (st == MON_OK)
+        snprintf(v, sizeof v, "within %d s of the controller", MON_SKEW_MS / 1000);
+    else
+        snprintf(v, sizeof v, "%.1f s %s the controller", (double)(d < 0 ? -d : d) / 1000, d < 0 ? "behind" : "ahead of");
+    ment_set(node, "skew", st, v, e && e->state == st ? e->since : now, now, MON_SERVE);
+}
+
+static void mon_online(const char *node, int delta)
+{
+    task_mutex_lock(&mon_lock);
+    {
+        mnode_t *m = mnode_find(node);
+        if (m) {
+            m->online += delta;
+            m->contact = now_ms();
+            if (!m->online)
+                m->caps = 0;
+        }
+    }
+    task_mutex_unlock(&mon_lock);
+}
+
+static void mon_seen(const char *node, int caps)
+{
+    task_mutex_lock(&mon_lock);
+    {
+        mnode_t *m = mnode_find(node);
+        if (m) {
+            m->contact = now_ms();
+            if (caps)
+                m->caps = 1;
+        }
+    }
+    task_mutex_unlock(&mon_lock);
+}
+
+/* an agent's CHECK */
+static void mon_check_msg(const char *node, const msg_t *m)
+{
+    char *kind = tlv_get_str(m->body, m->len, 10, 0), *clock = tlv_get_str(m->body, m->len, 9, 0);
+    int summary = kind && !strcmp(kind, "summary");
+    const uint8_t *cv;
+    size_t cl;
+    strv_t seen = {0};
+    int64_t now = now_ms();
+
+    task_mutex_lock(&mon_lock);
+    if (clock)
+        mon_skew(node, strtoll(clock, NULL, 10));
+    for (int i = 0; tlv_get(m->body, m->len, 1, i, &cv, &cl) == 0; i++) {
+        char *name = tlv_get_str(cv, cl, 1, 0), *value = tlv_get_str(cv, cl, 3, 0);
+        char *since = tlv_get_str(cv, cl, 4, 0), *checked = tlv_get_str(cv, cl, 5, 0);
+        int st = (int)tlv_get_u32(cv, cl, 2, 0);
+        mnode_t *mn = mnode_find(node);
+        monstate_t *e;
+        if (name && mn && strv_find(&mn->names, name) >= 0 && !controller_check(name) && st >= MON_OK &&
+            st <= MON_CRIT && (!(e = ment_find(node, name)) || e->owner == MON_AGENT)) {
+            ment_set(node, name, st, value ? value : "", since ? strtoll(since, NULL, 10) : now,
+                     checked ? strtoll(checked, NULL, 10) : now, MON_AGENT);
+            strv_push(&seen, xstrdup(name));
+        }
+        free(name);
+        free(value);
+        free(since);
+        free(checked);
+    }
+    if (summary) /* the agent has no others */
+        for (int i = 0; i < nments;) {
+            if (!strcmp(ments[i].node, node) && ments[i].owner == MON_AGENT && strv_find(&seen, ments[i].check) < 0)
+                ment_drop(i);
+            else
+                i++;
+        }
+    if (mon_changed) /* a change of state is in "cnc mon" at once; values wait for the next round */
+        mon_flush();
+    task_mutex_unlock(&mon_lock);
+    strv_free(&seen);
+    free(kind);
+    free(clock);
+}
+
+/* node-silent for every enrolled node; under mon_lock */
+static void mon_silence(void)
+{
+    int64_t now = now_ms(), limit = env_ms("CNC_MON_SILENT_MS", 3 * MON_SUMMARY_MS);
+    char lim[32];
+    if (limit % 60000 == 0)
+        snprintf(lim, sizeof lim, "%lldm", (long long)(limit / 60000));
+    else if (limit % 1000 == 0)
+        snprintf(lim, sizeof lim, "%llds", (long long)(limit / 1000));
+    else
+        snprintf(lim, sizeof lim, "%lldms", (long long)limit);
+    for (int i = 0; i < nmnodes; i++) {
+        mnode_t *m = &mnodes[i];
+        monstate_t *e;
+        int st;
+        char v[128];
+        if (!m->enrolled)
+            continue;
+        e = ment_find(m->node, "node-silent");
+        if (m->online && (!m->caps || now - m->contact <= limit)) {
+            st = MON_OK;
+            snprintf(v, sizeof v, m->caps ? "connected" : "connected (an agent without checks)");
+        } else if (now - m->contact > limit) {
+            st = MON_CRIT;
+            snprintf(v, sizeof v, m->online ? "connected, but nothing for more than %s" : "no contact for more than %s", lim);
+        } else {
+            st = e ? e->state : MON_OK;
+            snprintf(v, sizeof v, "disconnected");
+        }
+        ment_set(m->node, "node-silent", st, v, e && e->state == st ? e->since : now, now, MON_SERVE);
+    }
+}
+
+static void *monitor_task(void *arg)
+{
+    server_t *srv = arg;
+    int64_t tick = env_ms("CNC_MON_TICK_MS", 10000);
+    for (;;) {
+        session_t *live[256];
+        int n = 0;
+        mon_reload(srv);
+        task_mutex_lock(&reg_lock);
+        for (session_t *s = sessions; s && n < 256; s = s->next)
+            if (!s->closed) {
+                s->refs++;
+                live[n++] = s;
+            }
+        task_mutex_unlock(&reg_lock);
+        for (int i = 0; i < n; i++) {
+            mon_push(live[i]);
+            session_put(live[i]);
+        }
+        task_mutex_lock(&mon_lock);
+        mon_silence();
+        mon_flush();
+        task_mutex_unlock(&mon_lock);
+        task_sleep_ms((int)tick);
+    }
+    return NULL;
+}
+
+/* the table as the last server left it: each state keeps its since */
+static void mon_start(server_t *srv)
+{
+    char *dir = xasprintf("%s/alerts", srv->store);
+    mkdir(dir, 0750);
+    free(dir);
+    mon_path = mon_state_path(srv->store);
+    if (mon_state_read(mon_path, &ments, &nments) < 0)
+        logfail("mon", "cannot read %s: %s", mon_path, strerror(errno));
+    for (int i = 0; i < nments; i++)
+        ments[i].owner = controller_check(ments[i].check) || !strncmp(ments[i].value, "bad setting: ", 13) ? MON_SERVE
+                                                                                                            : MON_AGENT;
+    mon_reload(srv);
+}
+
 /* ---- an enrolled agent ---- */
 
 static void facts(client_t *cl, const char *name, const char *group, int index, msg_t *m, conn_t *c)
@@ -658,19 +1102,47 @@ static void agent_session(client_t *cl, conn_t *c)
     sess.next = sessions;
     sessions = &sess;
     task_mutex_unlock(&reg_lock);
+    mon_reload(srv);
+    mon_online(name, 1);
 
     while (conn_recv(c, &m) == 0) {
         tlv_t t = {0};
+        mon_seen(name, 0);
         if (session_deliver(&sess, &m)) {
             msg_free(&m);
             continue;
         }
         switch (m.type) {
-        case MSG_HELLO:
+        case MSG_HELLO: {
+            char *clock = tlv_get_str(m.body, m.len, 3, 0);
+            for (int i = 0;; i++) {
+                char *cap = tlv_get_str(m.body, m.len, 2, i);
+                if (!cap)
+                    break;
+                if (!strcmp(cap, "checks"))
+                    sess.checks = 1;
+                free(cap);
+            }
             tlv_add_str(&t, 1, srv->version);
             tlv_add_str(&t, 2, name);
             tlv_add_str(&t, 3, srv->cluster);
+            tlv_add_str(&t, 4, "checks");
             conn_send(c, MSG_HELLO, m.stream, t.buf, t.len);
+            if (sess.checks) {
+                mon_seen(name, 1);
+                if (clock) {
+                    task_mutex_lock(&mon_lock);
+                    mon_skew(name, strtoll(clock, NULL, 10));
+                    task_mutex_unlock(&mon_lock);
+                }
+                mon_push(&sess);
+            }
+            free(clock);
+            break;
+        }
+        case MSG_CHECK:
+            if (sess.checks)
+                mon_check_msg(name, &m);
             break;
         case MSG_FACTS:
             facts(cl, name, group, index, &m, c);
@@ -691,6 +1163,8 @@ static void agent_session(client_t *cl, conn_t *c)
         msg_free(&m);
     }
     session_end(&sess);
+    mon_online(name, -1);
+    free(sess.sent);
     logmsg(cl->peer, "%s disconnected", name);
     free(seen);
     free(name);
@@ -994,6 +1468,12 @@ int serve_main(const char *store, const char *cluster, const char *listen_spec, 
         ct = task_run(pool, ctl_acceptor, (void *)(intptr_t)cfd, 0);
         if (ct)
             task_detach(ct);
+    }
+    mon_start(&srv);
+    {
+        task_t *mt = task_run(pool, monitor_task, &srv, 0);
+        if (mt)
+            task_detach(mt);
     }
     t = task_run(pool, acceptor, &srv, 0);
     if (!t)

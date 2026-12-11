@@ -374,6 +374,46 @@ cnc analyse follow lb --since 10m -o json       # what came before too; one JSON
 - **Heartbeats.** Every 500 ms the agent sends what is new and its clock: everything written before then has been sent. A node that sends nothing for 60 s is given up, and an agent that stops ends its streams.
 - **Order.** A record is printed once every node still followed has reported at least 2 s past it, so a slower node's lines land in their place and the output never stalls. A node that goes away is named on stderr and the others go on. `^C` stops.
 
+## Checks
+
+A check is a setting, so it is set once on a group and every node gets it.
+The agent runs it on the node; `cnc serve` keeps what each check says.
+
+```sh
+cnc set 'prod.mon.check[root].disk' / -i
+cnc set 'prod.mon.check[root].crit' 95% -i
+cnc set 'prod.app.mon.check[health].http' http://127.0.0.1/health -i
+cnc set 'prod.app.mon.check[health].every' 30s -i
+cnc set 'prod.db.mon.check[mysql].svc' mysql -i
+cnc set 'prod.lb.mon.check[backends].haproxy' 'down > 0' -i
+cnc set 'prod.mon.check[raid].cmd' /usr/lib/nagios/plugins/check_raid -i
+
+cnc mon                  # every node's checks, the bad ones first
+cnc mon app --failed     # only warn and crit
+cnc mon -o json
+```
+
+| kind | target | ok, warn, crit |
+|------|--------|----------------|
+| `disk` | a mount point | used space or inodes, whichever is higher: warn 80%, crit 90% |
+| `mem` | `yes` | memory in use (from MemAvailable): warn 90%, crit 95% |
+| `load` | `1m`, `5m` or `15m` | load average per CPU: warn 2.0, crit 4.0 |
+| `svc` | a unit | `systemctl is-active`: active ok, activating or reloading warn, else crit |
+| `http` | `http://HOST[:PORT]/PATH` | a GET within the timeout with an `expect`ed status (`200`, `2xx`, `200-399`; default below 400), else crit; `warn`/`crit` on the time (`500ms`, `2s`) |
+| `tcp` | `HOST:PORT` | a connect within the timeout, else crit; `warn`/`crit` on the time |
+| `haproxy` | `[BACKEND] down > N` | crit when more servers than that are DOWN on HAProxy's runtime socket |
+| `cmd` | a shell command | exit 0 ok, 1 warn, 2 crit, as Nagios plugins; its first line is the value |
+
+Each check also takes `every` (default `60s`, at least `1s`) and `timeout`
+(default `10s`). `warn` and `crit` override the thresholds. A check whose
+settings do not make sense shows as `warn` with the reason, so a typo does not
+pass quietly.
+
+- **On the node.** Every check runs in a thread of its own, so a slow one does not hold up the rest; a command is killed with its children at the timeout. The agent sends a check's state when it changes, and a summary of all of them every minute. Checks go on while the agent is disconnected, and the controller gets a summary as soon as it is back.
+- **On the controller.** `cnc serve` sends each agent its checks when it connects and when a setting changes (within 10 s). It adds two checks for every enrolled node: `node-silent` goes crit when the agent has sent nothing for 3 minutes, and `skew` goes warn when the node's clock is more than 1 s off the controller's.
+- **Where it is kept.** `$store/alerts/state` holds each check's state, since when, when it last ran, and its value, so `cnc mon` works without the server, and a restarted server keeps each state's since. Every change of state goes to the event log too (`cnc logs --failed`).
+- **Not applied.** `mon.*`, `logs.*` and `analyse.*` are cnc's own settings, like `cnc.*`: they take effect without `cnc apply`, and `cnc plan` leaves them out.
+
 ## Output
 
 `cnc log` prints one line per change, newest first, in local time, and always
@@ -418,6 +458,7 @@ objects, without colors. Times are UTC as stored, nodes are full addresses:
 | `drift`    | file cnc wrote | `node`, `host`, `path`, `version`, `state` (`ok`, `changed`, `missing`, or `unknown` with `error`) |
 | `logs`     | event          | `time`, `who`, `status` (`ok` or `failed`), `event` |
 | `agents`   | node           | `node`, `host`, `key` (whole), `online` (null while `cnc serve` is not running), `last_contact` (Unix time), `from`, `facts` |
+| `mon`      | check          | `node`, `host`, `check`, `state` (`ok`, `warn`, `crit`), `since` and `checked` (epoch ms), `value` |
 
 ```sh
 cnc status -o json | jq -r '.[] | select(.pending > 0) | .node'
@@ -482,3 +523,9 @@ HAProxy config, and `cnc maint` / `cnc ready` drain nodes through HAProxy's
 runtime API. `cnc apply --rolling N` rolls changes out in batches, draining
 each batch from its balancers and gating on their health checks.
 `cnc replace` and `cnc bind` handle new hardware and swapped NICs.
+
+Logs: sources per node with the defaults of its layers, pulls and live
+follows over a side port, and analysis sessions (`cnc analyse`). Checks:
+`mon.check[NAME]` settings run by the agent, `node-silent` and `skew` from
+the controller, and `cnc mon`. Next: alerts to webhooks, then checks on log
+patterns.

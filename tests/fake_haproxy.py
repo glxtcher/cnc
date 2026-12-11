@@ -3,7 +3,8 @@
 
     fake_haproxy.py SOCKET LOG BACKEND/SERVER=SESSIONS[!] ...
 
-Answers "set server B/S state ready|drain|maint" and "show stat" on a unix
+Answers "set server B/S state ready|drain|maint", "set server B/S health up|down"
+and "show stat" on a unix
 socket, one command per connection, as HAProxy does in non-interactive mode.
 A draining server loses one session per "show stat"; with "!" it never does.
 Every command goes to LOG.
@@ -21,6 +22,8 @@ for spec in sys.argv[3:]:
 
 
 def status(s):
+    if s.get("down") and s["state"] == "ready":
+        return "DOWN"
     return {"ready": "UP", "drain": "DRAIN", "maint": "MAINT"}[s["state"]]
 
 
@@ -33,6 +36,12 @@ def answer(cmd):
         if words[4] not in ("ready", "drain", "maint"):
             return "'set server <srv> state' expects 'ready', 'drain' and 'maint'.\n"
         s["state"] = words[4]
+        return ""
+    if words[:2] == ["set", "server"] and len(words) == 5 and words[3] == "health":
+        s = servers.get(words[2])
+        if not s:
+            return "No such server.\n"
+        s["down"] = words[4] == "down"
         return ""
     if cmd == "show stat":
         out = ["# pxname,svname,qcur,qmax,scur,smax,status,"]
