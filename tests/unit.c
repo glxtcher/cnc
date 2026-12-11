@@ -6,6 +6,8 @@
 #include "gz.h"
 #include "logparse.h"
 #include "logwire.h"
+#include "session.h"
+#include "apply.h"
 #include "resolve.h"
 #include "sha256.h"
 #include "util.h"
@@ -634,6 +636,129 @@ static void test_logwire(void)
     }
 }
 
+static void test_session(void)
+{
+    char tmpl[] = "/tmp/cnc-unit-XXXXXX", *store = mkdtemp(tmpl), *err = NULL;
+    asession_t s;
+    strv_t files = {0};
+    char text[64];
+    int64_t base = 1796962827000;
+    CHECK(store != NULL);
+    if (!store)
+        return;
+    CHECK(asession_open(store, "../x", 1, &s, &err) < 0);
+    free(err);
+    err = NULL;
+    CHECK(asession_open(store, "t1", 0, &s, &err) < 0); /* not there, not made */
+    free(err);
+    err = NULL;
+    CHECK(asession_open(store, "t1", 1, &s, &err) == 0 && s.nseg == 0);
+    asession_close(&s);
+
+    /* two nodes; a's records a little out of order and once far back (a new run) */
+    strv_push(&files, xstrdup("/var/log/app.log"));
+    for (int node = 0; node < 2; node++) {
+        segw_t *w;
+        int bad = 0;
+        {
+            char *dir = xasprintf("%s/analyse/t1", store);
+            segmeta_t m = {node ? "farm.b[0]" : "farm.a[0]", node ? "b-1" : "a-1", "app", "app", node ? "b" : "a",
+                           "iso", 0, &files, 0, 0};
+            w = segw_open(dir, m.node, "app", &err);
+            CHECK(w != NULL);
+            for (int i = 0; w && i < 20000; i++) {
+                logrec_t r = {0};
+                int64_t ms = base + i * 10 + node * 5;
+                if (!node && i % 7 == 3)
+                    ms -= 25; /* written late */
+                if (!node && i == 15000)
+                    ms = base; /* far back: after two blocks were written */
+                snprintf(text, sizeof text, "n%d i%d", node, i);
+                r.ms = ms;
+                r.level = i % 100 == 0 ? LL_ERROR : LL_INFO;
+                r.text = text;
+                r.len = strlen(text);
+                r.seq = (uint64_t)i;
+                r.offset = (uint64_t)i * 40;
+                bad |= segw_add(w, &r) != 0;
+            }
+            CHECK(!bad);
+            if (w)
+                CHECK(segw_close(w, &m, &err) == 0);
+            free(dir);
+        }
+    }
+    CHECK(asession_open(store, "t1", 0, &s, &err) == 0 && s.nseg == 2);
+    if (s.nseg == 2) {
+        aquery_t q = {0};
+        amerge_t *m;
+        logrec_t r;
+        int seg, n = 0, sorted = 1, errors = 0;
+        int64_t prev = 0;
+        uint32_t prevseg = 0;
+        CHECK(s.seg[0].records == 20000 && !strcmp(s.seg[0].host, "a-1") && s.seg[0].files.n == 1);
+        CHECK(s.seg[0].nruns == 2 && s.seg[1].nruns == 1);
+        m = amerge_open(&s, &q, &err);
+        CHECK(m != NULL);
+        while (m && amerge_next(m, &seg, &r, &err) == 1) {
+            if (r.ms < prev || (r.ms == prev && (uint32_t)seg < prevseg))
+                sorted = 0;
+            prev = r.ms;
+            prevseg = (uint32_t)seg;
+            n++;
+        }
+        amerge_close(m);
+        CHECK(n == 40000 && sorted);
+
+        q.since = base + 1000;
+        q.until = base + 1999;
+        q.min_level = LL_ERROR;
+        m = amerge_open(&s, &q, &err);
+        n = 0;
+        while (m && amerge_next(m, &seg, &r, &err) == 1) {
+            errors += r.level == LL_ERROR && r.ms >= q.since && r.ms <= q.until;
+            n++;
+        }
+        amerge_close(m);
+        CHECK(n == 2 && errors == 2); /* i = 100 on each node */
+        {
+            regex_t re;
+            unsigned char pick[2] = {0, 1};
+            regcomp(&re, "^n1 i1999[0-9]$", REG_EXTENDED | REG_NOSUB);
+            memset(&q, 0, sizeof q);
+            q.grep = &re;
+            q.pick = pick;
+            m = amerge_open(&s, &q, &err);
+            n = 0;
+            while (m && amerge_next(m, &seg, &r, &err) == 1)
+                n += seg == 1;
+            amerge_close(m);
+            CHECK(n == 10);
+            regfree(&re);
+        }
+        /* trim to about half: the oldest blocks go */
+        {
+            off_t before = s.seg[0].size + s.seg[1].size;
+            long d = asession_trim(&s, (uint64_t)before / 2, &err);
+            CHECK(d > 0 && s.nseg >= 1);
+            CHECK((uint64_t)(s.seg[0].size + (s.nseg > 1 ? s.seg[1].size : 0)) <= (uint64_t)before / 2);
+        }
+    }
+    asession_close(&s);
+    {
+        asession_info_t *v;
+        int n = asession_list(store, &v);
+        CHECK(n == 1 && !strcmp(v[0].name, "t1") && v[0].segments >= 1);
+        asession_info_free(v, n);
+    }
+    CHECK(asession_expire(store, 7) == 0);
+    CHECK(asession_drop(store, "t1", &err) == 0);
+    CHECK(asession_drop(store, "t1", &err) < 0);
+    free(err);
+    strv_free(&files);
+    rmtree(store);
+}
+
 int main(void)
 {
     test_sha256();
@@ -647,6 +772,7 @@ int main(void)
     test_reactor();
     test_logparse();
     test_logwire();
+    test_session();
     printf("unit: %d checks, %d failed\n", runs, fails);
     return fails ? 1 : 0;
 }

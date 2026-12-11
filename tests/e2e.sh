@@ -869,7 +869,7 @@ show stat" cat "$CNC_HOME/haproxy.log"
     f set farm.analyse.ports 0 -i >/dev/null
     out=$(f analyse fetch db 2>&1)
     case $out in
-    *"04:00:00.100] db-1 app [info] "*"one, rotated"*"04:00:01.000] db-1 app [info] "*"worker one"*"WARN login *** ok"*"[error] "*"ERROR three
+    *"04:00:00.100] [db-1] [app] "*"one, rotated"*"04:00:01.000] [db-1] [app] "*"worker one"*"WARN login *** ok"*"ERROR three
   at line 7"*"worker three"*"five"*) ok ;;
     *) bad "fetch merges sources in time order"; echo "$out" >&2 ;;
     esac
@@ -878,7 +878,7 @@ show stat" cat "$CNC_HOME/haproxy.log"
     contains "fetch summary" "app: 4 records (iso), 2 files" f analyse fetch db -v
     contains "fetch total" "6 records from 1 of 1 nodes" f analyse fetch db -v
     out=$(f analyse fetch db --source app --level warn 2>/dev/null)
-    case $out in *"[warn]"*"[error]"*) case $out in *"[info]"*) bad "fetch level filter" ;; *) ok ;; esac ;; *) bad "fetch level"; echo "$out" >&2 ;; esac
+    case $out in *"WARN login"*"ERROR three"*) case $out in *"INFO"*) bad "fetch level filter" ;; *) ok ;; esac ;; *) bad "fetch level"; echo "$out" >&2 ;; esac
     out=$(f analyse fetch db --since 2026-12-11T04:00:01Z --until 2026-12-11T04:00:03Z --source app,worker 2>/dev/null)
     case $out in *"rotated"*|*"five"*) bad "fetch since/until"; echo "$out" >&2 ;; *"worker one"*"three"*) ok ;; *) bad "fetch since/until"; echo "$out" >&2 ;; esac
     contains "fetch grep" "worker three" f analyse fetch db --grep 'w.rker t'
@@ -888,6 +888,50 @@ show stat" cat "$CNC_HOME/haproxy.log"
     contains "fetch unknown source" "no node of these has a log source named nope" f analyse fetch db --source nope
     contains "fetch bad level" "--level loud" f analyse fetch db --level loud
     contains "fetch bad since" "--since someday" f analyse fetch db --since someday
+
+    # analysis sessions: pulled once, kept compressed, read back merged
+    contains "show before any pull" "no analysis session default" f analyse show
+    contains "list before any pull" "no analysis sessions" f analyse list
+    contains "pull into a session" "session default: pulled 6 records from 1 of 1 nodes" f analyse pull db
+    contains "list sessions" "* default" f analyse list
+    out=$(f analyse show 2>&1)
+    case $out in
+    *"04:00:00.100] [db-1] [app] "*"one, rotated"*"worker one"*"WARN login *** ok"*"ERROR three
+  at line 7"*"worker three"*"five"*) ok ;;
+    *) bad "show merges the session"; echo "$out" >&2 ;;
+    esac
+    out=$(f analyse show --level warn)
+    case $out in *"WARN login"*"ERROR three"*) case $out in *INFO*|*DEBUG*) bad "show level" ;; *) ok ;; esac ;; *) bad "show level"; echo "$out" >&2 ;; esac
+    out=$(f analyse show --source worker)
+    case $out in *"worker one"*"worker three"*) case $out in *rotated*) bad "show source" ;; *) ok ;; esac ;; *) bad "show source"; echo "$out" >&2 ;; esac
+    contains "show by node" "worker three" f analyse show 'db[0]'
+    [ -z "$(f analyse show 'web[0]')" ] && ok || bad "show for a node the session does not have"
+    contains "grep a session" "  at line 7" f analyse grep 'line 7'
+    out=$(f analyse around 04:00:02 1s)
+    case $out in *"worker one"*"WARN login"*"ERROR three"*) case $out in *rotated*|*five*) bad "around span" ;; *) ok ;; esac ;; *) bad "around"; echo "$out" >&2 ;; esac
+    out=$(f analyse show --since 04:00:04)
+    case $out in *five*) case $out in *three*) bad "show since a time of day" ;; *) ok ;; esac ;; *) bad "show since a time of day"; echo "$out" >&2 ;; esac
+    out=$(f analyse count by source)
+    case $out in *"app"*" 4"*"worker"*" 2"*"6 records"*) ok ;; *) bad "count by source"; echo "$out" >&2 ;; esac
+    jexpect "count per span" "3 [2, 3, 1]" "len(d), [x['count'] for x in d]" f analyse count per 2s -o json
+    jexpect "export" "6 db-1 app" "len(d), d[0]['host'], d[0]['service']" f analyse export
+    fails "count by something unknown" f analyse count by colour
+    fails "around without a time" f analyse around
+    contains "around a bad time" "someday:" f analyse around someday
+    f analyse pull db --source app >/dev/null 2>&1
+    jexpect "a pull replaces that source's records" "6" "len(d)" f analyse export
+    out=$(printf 'show --source worker\nbogus\ncount by service\n' | f analyse 2>&1)
+    case $out in *"worker one"*"unknown analyse command 'bogus'"*"app"*"6"*) ok ;; *) bad "shell reads commands"; echo "$out" >&2 ;; esac
+    contains "pull into a named session" "session other: pulled 2 records" f analyse -s other pull db --source worker
+    out=$(f analyse list)
+    case $out in *"  default"*"* other"*) ok ;; *) bad "list marks the current session"; echo "$out" >&2 ;; esac
+    jexpect "list json" "2 other 2" "len(d), [x['session'] for x in d if x['current']][0], d[1]['records']" f analyse list -o json
+    contains "drop a session" "dropped session other" f analyse drop other
+    contains "after dropping the current one, default" "* default" f analyse list
+    fails "drop twice" f analyse drop other
+    fails "bad session name" f analyse -s ../x list
+    case $(stat -c %a "$CNC_HOME/farm/analyse/default/farm.db[0]@app.seg" 2>&1) in 600) ok ;; *) bad "segments only for the controller's user" ;; esac
+    f analyse drop default >/dev/null
     f set web.logs.source[app].path /var/log/app/app.log -i >/dev/null
     out=$(f analyse fetch 2>&1)
     case $out in *"farm.web[0] web-1: no agent is enrolled for it"*) ok ;; *) bad "fetch with a node not enrolled"; echo "$out" >&2 ;; esac

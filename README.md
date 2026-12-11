@@ -339,6 +339,29 @@ cnc analyse fetch db -v                                # also how many records e
 - **Clocks.** Each node reports its clock as it answers. A node whose clock is more than a second off is named after the records, and its times are left as it wrote them.
 - **Failures.** A node that is offline, not enrolled, or whose connection breaks is named on stderr with the reason; the others' records are still printed, and the exit status is 1.
 
+### Analysis sessions
+
+`cnc analyse pull` keeps what it pulls in a session, so an incident can be looked at from every side without asking the nodes again. `cnc analyse` alone opens a shell on the session, with completion of commands, nodes and sources when the system has libreadline (loaded at run time). Every shell command is also a subcommand, for scripts:
+
+```sh
+cnc analyse pull app --since 2h                     # into the current session (default: "default")
+cnc analyse show --since 03:10 --until 03:20        # merged; a time of day is on the session's last day
+cnc analyse show app[1] --source nginx-access --level warn
+cnc analyse around 03:14:07.250 30s                 # every host, 30 s either side
+cnc analyse grep 'deadlock|timeout'
+cnc analyse count by host,service per 1m            # also -o json
+cnc analyse export --since 03:10 > incident.json    # show as JSON
+cnc analyse -s incident-42 pull db --since 1d       # a named session; it becomes the current one
+cnc analyse list                                    # sessions, sizes, time spans; use NAME, drop NAME
+```
+
+Records print in local time with their host and service: `[2026-12-11 04:14:07.250] [app-2] [nginx] "GET /cart" 502`. Errors are red and warnings yellow when colors are on.
+
+- **Storage.** A session is `$store/analyse/NAME/`, with one segment per node and source (mode 0600). A segment is a run of blocks of up to 4096 records, each sorted by time and stored as columns (time and sequence deltas, levels, offsets, lengths, then the texts) under deflate: a million access log lines of 75 MB take about 11 MB. Only the block index stays in memory, so a query reads just the blocks in its time range (`around` on a million lines takes about 10 ms).
+- **Merge.** `show` and the others merge the segments with a heap, decoding one block per segment at a time, so memory does not grow with the session. Lines a service writes slightly out of order are sorted as they are written; a block that still overlaps the one before it starts a new run, and the merge reads every run.
+- **Pulling again.** A pull replaces what the session holds for each node and source it pulls. A node or source that fails keeps what the session had of it.
+- **Size and age.** A session is capped at `analyse.max` (default `2G`); past it the oldest blocks are dropped. Sessions not used for 7 days are removed.
+
 ## Output
 
 `cnc log` prints one line per change, newest first, in local time, and always
