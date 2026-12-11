@@ -397,6 +397,29 @@ int op_apply(cluster_t *c, const op_t *o, char **err)
         addr_free(&a);
         return 0;
     }
+    if (!strcmp(o->verb, "host")) {
+        /* host G[I] OLD NEW: the node's hardware was replaced; index, roles and settings stay */
+        const char *br;
+        char *g;
+        node_t *n;
+        if (need(o, 3, err) < 0)
+            return -1;
+        br = strrchr(o->f[0], '[');
+        if (!br) {
+            *err = xasprintf("host: %s is not a node", o->f[0]);
+            return -1;
+        }
+        g = xstrndup(o->f[0], (size_t)(br - o->f[0]));
+        n = find_node(c, g, atoi(br + 1));
+        free(g);
+        if (!n) {
+            *err = xasprintf("host: no node %s", o->f[0]);
+            return -1;
+        }
+        free(n->host);
+        n->host = xstrdup(o->f[2]);
+        return 0;
+    }
     if (!strcmp(o->verb, "res"))
         return 0; /* the result of an apply on a node: history, not state */
     *err = xasprintf("unknown journal verb '%s'", o->verb);

@@ -210,6 +210,26 @@ their changes pending, and `cnc status` shows them. Each batch is its own record
 in the log. Nodes in maintenance stay out of their balancers. `--no-drain`
 skips the balancers.
 
+### Hardware changes
+
+```sh
+cnc replace app[2] --with app-7 -i    # new hardware for app[2]
+cnc bind app[2].net.vpc               # the NICs its agent reports, and what each is bound to
+cnc bind app[2].net.vpc ens19 -i      # or a MAC: 52:54:00:12:34:57
+```
+
+`cnc replace` keeps the node's index, roles and settings and gives it a new
+host. A `hostname` that was the old host's name follows it. The node goes
+into maintenance, and its balancers get the new server line, disabled. The
+old agent key, its facts and what was applied to the node are forgotten, so the
+next `cnc apply` writes the full config. It prints the one-time `cncd enroll`
+line for the new host, and the steps after: `cnc bind` for purposes that were
+bound by MAC, `cnc apply`, `cnc ready`. `cnc bind` checks the NIC against the
+agent's `hw.nic.<dev>.mac` facts (`--force` binds one it has not reported),
+refuses a NIC that another purpose already uses, and removes the other kind of
+binding (`.dev` for a MAC, `.mac` for a name). New disks or more memory need no
+command: they arrive as fact changes in the log and re-plan what uses them.
+
 ## The store
 
 `$CNC_HOME/<cluster>/journal` (default `/var/lib/cnc`) is an append-only text
@@ -233,5 +253,4 @@ applies changes over it (`cnc serve`, `cncd`). Load balancer fronts become
 HAProxy config, and `cnc maint` / `cnc ready` drain nodes through HAProxy's
 runtime API. `cnc apply --rolling N` rolls changes out in batches, draining
 each batch from its balancers and gating on their health checks.
-
-Next: hardware changes (`cnc replace`, `cnc bind`).
+`cnc replace` and `cnc bind` handle new hardware and swapped NICs.
