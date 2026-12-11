@@ -9,8 +9,10 @@
 #include "snapshot.h"
 #include "backup.h"
 #include "logsrc.h"
+#include "logpull.h"
 
 #include <ctype.h>
+#include <regex.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -62,6 +64,9 @@ static const char *usage_text =
     "  fsck                               check the journal's hash chain, and each snapshot against it\n"
     "  analyse sources [NODES]            each node's log sources: logs.source[NAME] settings and\n"
     "                                     the ones its layers bring (nginx, haproxy, mysql, ...)\n"
+    "  analyse fetch [NODES]              pull their logs and print them merged by time, host,\n"
+    "                                     service; --source NAME[,NAME] --since T --until T\n"
+    "                                     --level L --grep RE --ports RANGE (else analyse.ports)\n"
     "  backup FILE|-                      the cluster's store in one file: journal, snapshot,\n"
     "                                     controller keys, agents, node states, file versions\n"
     "  restore FILE|- [-i]                check a backup and put it in place; an existing store\n"
@@ -105,6 +110,11 @@ typedef struct {
     const char *with;  /* --with HOST */
     const char *color; /* --color[=WHEN] */
     const char *since; /* --since T */
+    const char *until; /* --until T */
+    const char *level; /* --level L */
+    const char *grep;  /* --grep RE */
+    const char *source; /* --source NAME[,NAME] */
+    const char *ports; /* --ports RANGE */
     int failed;        /* --failed */
     int follow;        /* -f */
     int json;          /* -o json */
@@ -164,6 +174,16 @@ static void parse_opts(int argc, char **argv, opts_t *o)
             o->json = !strcmp(a + 9, "json");
         } else if (!strcmp(a, "--since") && i + 1 < argc)
             o->since = argv[++i];
+        else if (!strcmp(a, "--until") && i + 1 < argc)
+            o->until = argv[++i];
+        else if (!strcmp(a, "--level") && i + 1 < argc)
+            o->level = argv[++i];
+        else if (!strcmp(a, "--grep") && i + 1 < argc)
+            o->grep = argv[++i];
+        else if (!strcmp(a, "--source") && i + 1 < argc)
+            o->source = argv[++i];
+        else if (!strcmp(a, "--ports") && i + 1 < argc)
+            o->ports = argv[++i];
         else if (!strcmp(a, "--failed"))
             o->failed = 1;
         else if (!strcmp(a, "-f") || !strcmp(a, "--follow"))
@@ -2895,12 +2915,278 @@ static int analyse_sources(const opts_t *o, const char *cluster)
     return 0;
 }
 
+/* ---- pulling logs ---- */
+
+typedef struct {
+    int64_t ms;
+    uint64_t seq;
+    uint64_t offset;
+    size_t text;  /* in the arena */
+    uint32_t len, rank;
+    int32_t file;
+    uint16_t node, src;
+    uint8_t level;
+} frec_t;
+
+typedef struct {
+    pullnode_t *nodes;
+    uint32_t **rank; /* [node][source]: the place of (host, service) among all */
+    frec_t *v;
+    size_t n, cap;
+    sb_t arena;
+} fetch_t;
+
+static int fetch_rec(void *ctx, pullnode_t *nd, int src, const logrec_t *r)
+{
+    fetch_t *f = ctx;
+    frec_t *x;
+    if (f->n == f->cap) {
+        f->cap = f->cap ? f->cap * 2 : 4096;
+        f->v = xrealloc(f->v, f->cap * sizeof *f->v);
+    }
+    x = &f->v[f->n++];
+    x->ms = r->ms;
+    x->seq = r->seq;
+    x->offset = r->offset;
+    x->file = r->file;
+    x->level = (uint8_t)r->level;
+    x->node = (uint16_t)(nd - f->nodes);
+    x->src = (uint16_t)src;
+    x->rank = f->rank[x->node][src];
+    x->text = f->arena.len;
+    x->len = (uint32_t)r->len;
+    sb_addn(&f->arena, r->text, r->len);
+    return 0;
+}
+
+/* epoch ms, then host, then service, then the order in its source */
+static int frec_cmp(const void *a, const void *b)
+{
+    const frec_t *x = a, *y = b;
+    if (x->ms != y->ms)
+        return x->ms < y->ms ? -1 : 1;
+    if (x->rank != y->rank)
+        return x->rank < y->rank ? -1 : 1;
+    if (x->seq != y->seq)
+        return x->seq < y->seq ? -1 : 1;
+    return 0;
+}
+
+typedef struct {
+    const char *host, *service;
+    int node, src;
+} rankkey_t;
+
+static int rankkey_cmp(const void *a, const void *b)
+{
+    const rankkey_t *x = a, *y = b;
+    int c = strcmp(x->host, y->host);
+    if (!c)
+        c = strcmp(x->service, y->service);
+    if (!c)
+        c = x->node != y->node ? x->node - y->node : x->src - y->src;
+    return c;
+}
+
+static int analyse_fetch(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    int *idx = NULL, n, failed = 0, down = 0, nkeys = 0, any = 0;
+    opts_t o2 = *o;
+    pullnode_t *nodes;
+    logsrc_t **srcs;
+    int *nsrcs;
+    char **names;
+    strv_t want = {0};
+    logquery_t q = {0};
+    fetch_t f = {0};
+    rankkey_t *keys;
+    char *err = NULL, *ports = NULL, *origin = NULL;
+    strv_t online = {0};
+
+    if (o->since && log_when(o->since, &q.since) < 0)
+        die("--since %s: a time (2026-12-11T04:00, 1796955627) or how long ago (90s, 15m, 2h, 3d)", o->since);
+    if (o->until && log_when(o->until, &q.until) < 0)
+        die("--until %s: a time (2026-12-11T04:00, 1796955627) or how long ago (90s, 15m, 2h, 3d)", o->until);
+    if (o->level && (q.min_level = log_level_parse(o->level)) < 0)
+        die("--level %s: trace, debug, info, notice, warn, error or crit", o->level);
+    if (o->grep) {
+        regex_t re;
+        if (regcomp(&re, o->grep, REG_EXTENDED | REG_NOSUB) != 0)
+            die("--grep %s: not an extended regular expression", o->grep);
+        regfree(&re);
+        q.grep = o->grep;
+    }
+    if (o->source)
+        want = strv_split(o->source, ',');
+
+    o2.args.v = o->args.v + 1;
+    o2.args.n = o->args.n - 1;
+    store_open(&s, cluster, 0);
+    if (ctl_online(s.dir, &online) < 0)
+        die("cnc serve is not running: logs come from the agents connected to it");
+    strv_free(&online);
+    n = pick_nodes(&s, &o2, &idx);
+    nodes = xcalloc((size_t)n + 1, sizeof *nodes);
+    srcs = xcalloc((size_t)n + 1, sizeof *srcs);
+    nsrcs = xcalloc((size_t)n + 1, sizeof *nsrcs);
+    names = xcalloc((size_t)n + 1, sizeof *names);
+    f.rank = xcalloc((size_t)n + 1, sizeof *f.rank);
+    for (int i = 0; i < n; i++) {
+        node_t *nd = &s.c.nodes[idx[i]];
+        kvlist_t st;
+        int ns, k = 0;
+        if (node_state(&s.c, nd, &st, &err) < 0) {
+            nodes[i].err = err; /* this one only */
+            err = NULL;
+            ns = 0;
+        } else {
+            ns = logsrc_list(&st, &srcs[i]);
+            kvlist_free(&st);
+        }
+        /* only the sources asked for */
+        for (int j = 0; j < ns; j++) {
+            if (want.n && strv_find(&want, srcs[i][j].name) < 0)
+                continue; /* stays behind the ones asked for, freed with them */
+            if (k != j) {
+                logsrc_t tmp = srcs[i][k];
+                srcs[i][k] = srcs[i][j];
+                srcs[i][j] = tmp;
+            }
+            k++;
+        }
+        nsrcs[i] = ns;
+        names[i] = xasprintf("%s.%s[%d]", s.c.name, nd->group, nd->index);
+        nodes[i].group = nd->group;
+        nodes[i].index = nd->index;
+        nodes[i].host = nd->host;
+        nodes[i].src = srcs[i];
+        nodes[i].nsrc = k;
+        f.rank[i] = xcalloc((size_t)k + 1, sizeof **f.rank);
+        nkeys += k;
+        any += k > 0;
+    }
+    if (!any)
+        die(want.n ? "no node of these has a log source named %s (see cnc analyse sources)"
+                   : "these nodes have no log sources%s (see cnc analyse sources)",
+            want.n ? o->source : "");
+    keys = xcalloc((size_t)nkeys + 1, sizeof *keys);
+    nkeys = 0;
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < nodes[i].nsrc; k++)
+            keys[nkeys++] = (rankkey_t){nodes[i].host, nodes[i].src[k].service, i, k};
+    qsort(keys, (size_t)nkeys, sizeof *keys, rankkey_cmp);
+    for (int r = 0; r < nkeys; r++)
+        f.rank[keys[r].node][keys[r].src] = (uint32_t)r;
+    free(keys);
+
+    if (!o->ports && level_value(&s.c, NULL, "analyse.ports", &ports, &origin, &err) < 0)
+        die("%s", err);
+    f.nodes = nodes;
+    if (logpull(s.dir, o->ports ? o->ports : ports, nodes, n, &q, fetch_rec, &f, &err) < 0)
+        die("%s", err);
+    qsort(f.v, f.n, sizeof *f.v, frec_cmp);
+
+    if (o->json)
+        fputs(f.n ? "[\n" : "[]\n", stdout);
+    for (size_t i = 0; i < f.n; i++) {
+        const frec_t *x = &f.v[i];
+        const pullnode_t *nd = &nodes[x->node];
+        const logsrc_t *src = &nd->src[x->src];
+        const char *text = f.arena.s + x->text;
+        char when[32];
+        if (o->json) {
+            sb_t b = {0};
+            char *t = xstrndup(text, x->len);
+            const strv_t *fl = &nd->files[x->src];
+            sb_addf(&b, "  {\"ms\": %lld, \"node\": ", (long long)x->ms);
+            json_str(&b, names[x->node]);
+            sb_add(&b, ", \"host\": ");
+            json_str(&b, nd->host);
+            sb_add(&b, ", \"service\": ");
+            json_str(&b, src->service);
+            sb_add(&b, ", \"source\": ");
+            json_str(&b, src->name);
+            sb_add(&b, ", \"level\": ");
+            json_str(&b, log_level_name(x->level));
+            sb_add(&b, ", \"text\": ");
+            json_str(&b, t);
+            sb_add(&b, ", \"file\": ");
+            json_str(&b, x->file >= 0 && x->file < fl->n ? fl->v[x->file] : NULL);
+            sb_addf(&b, ", \"offset\": %llu, \"seq\": %llu}%s\n", (unsigned long long)x->offset,
+                    (unsigned long long)x->seq, i + 1 < f.n ? "," : "");
+            fputs(b.s, stdout);
+            sb_free(&b);
+            free(t);
+        } else {
+            int c = x->level >= LL_ERROR ? C_FAIL : x->level == LL_WARN ? C_WARN : C_DIM;
+            printf("%s[%s]%s %s%s%s %s %s[%s]%s %.*s\n", col(C_DIM), log_fmt_time(x->ms, when), col(C_RESET),
+                   col(C_ADDR), nd->host, col(C_RESET), src->service, col(c), log_level_name(x->level), col(C_RESET),
+                   (int)x->len, text);
+        }
+    }
+    if (o->json && f.n)
+        fputs("]\n", stdout);
+    fflush(stdout);
+
+    /* how each node went, where it does not mix with the records */
+    for (int i = 0; i < n; i++) {
+        pullnode_t *nd = &nodes[i];
+        if (nd->err) {
+            fprintf(stderr, "%s %s: %s\n", names[i], nd->host, nd->err);
+            failed++;
+            down++;
+        } else if (nd->nsrc) {
+            for (int k = 0; k < nd->nsrc; k++) {
+                if (nd->serr[k]) {
+                    fprintf(stderr, "%s %s: %s: %s\n", names[i], nd->host, nd->src[k].name, nd->serr[k]);
+                    failed++;
+                } else if (nd->src[k].path && !nd->files[k].n) {
+                    fprintf(stderr, "%s %s: %s: no files at %s\n", names[i], nd->host, nd->src[k].name,
+                            nd->src[k].path);
+                } else if (o->verbose) {
+                    fprintf(stderr, "%s %s: %s: %ld records (%s), %d files\n", names[i], nd->host, nd->src[k].name,
+                            nd->count[k], nd->fmt[k] ? nd->fmt[k] : "?", nd->files[k].n);
+                }
+            }
+            if (nd->skew_ms)
+                fprintf(stderr, "%s %s: its clock is %.1fs %s of this one; times are as the node wrote them\n",
+                        names[i], nd->host, (double)(nd->skew_ms < 0 ? -nd->skew_ms : nd->skew_ms) / 1000,
+                        nd->skew_ms > 0 ? "ahead" : "behind");
+        }
+    }
+    if (o->verbose)
+        fprintf(stderr, "%zu records from %d of %d nodes\n", f.n, n - down, n);
+
+    for (int i = 0; i < n; i++) {
+        pullnode_free(&nodes[i]);
+        logsrc_free(srcs[i], nsrcs[i]);
+        free(f.rank[i]);
+        free(names[i]);
+    }
+    free(f.rank);
+    free(f.v);
+    sb_free(&f.arena);
+    free(nodes);
+    free(srcs);
+    free(nsrcs);
+    free(names);
+    free(ports);
+    free(origin);
+    strv_free(&want);
+    free(idx);
+    store_close(&s);
+    return failed ? 1 : 0;
+}
+
 static int cmd_analyse(const opts_t *o, const char *cluster)
 {
     const char *sub = o->args.n >= 2 ? o->args.v[1] : "";
     if (!strcmp(sub, "sources"))
         return analyse_sources(o, cluster);
-    die("usage: cnc analyse sources [NODES] (pulling and reading logs come next)");
+    if (!strcmp(sub, "fetch"))
+        return analyse_fetch(o, cluster);
+    die("usage: cnc analyse sources|fetch [NODES] (sessions and follow come next)");
 }
 
 /* ---- backup and restore ---- */

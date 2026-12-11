@@ -5,6 +5,7 @@
  * a 64 KiB ring that holds the 32 KiB a back reference may reach plus up to
  * 32 KiB not yet handed to the callback.
  */
+#define _GNU_SOURCE
 #include "gz.h"
 #include "util.h"
 
@@ -414,4 +415,211 @@ int gz_is(const char *path)
     b = getc(f);
     fclose(f);
     return a == 0x1f && b == 0x8b;
+}
+
+/* ---- in memory ---- */
+
+typedef struct {
+    char *buf;
+    size_t len, cap, max;
+    int over;
+} memout_t;
+
+static int mem_out(void *ctx, const char *p, size_t n)
+{
+    memout_t *m = ctx;
+    if (m->len + n > m->max) {
+        m->over = 1;
+        return 1;
+    }
+    if (m->len + n + 1 > m->cap) {
+        m->cap = (m->len + n + 1) * 2;
+        m->buf = xrealloc(m->buf, m->cap);
+    }
+    memcpy(m->buf + m->len, p, n);
+    m->len += n;
+    return 0;
+}
+
+int inflate_raw(const void *in, size_t n, size_t max, char **out, size_t *out_len, char **err)
+{
+    memout_t m = {0};
+    inf_t *s;
+    FILE *f;
+    int rc = 0;
+
+    *out = NULL;
+    *out_len = 0;
+    if (!n) {
+        *err = xstrdup("empty deflate data");
+        return -1;
+    }
+    f = fmemopen((void *)in, n, "rb");
+    if (!f) {
+        *err = xstrdup("out of memory");
+        return -1;
+    }
+    m.max = max;
+    s = xcalloc(1, sizeof *s);
+    s->f = f;
+    s->out = mem_out;
+    s->ctx = &m;
+    if (inflate_stream(s) < 0) {
+        *err = xasprintf("damaged deflate data: %s", s->bad ? s->bad : "cut short");
+        rc = -1;
+    } else {
+        flush(s);
+        if (m.over) {
+            *err = xasprintf("deflate data longer than %zu bytes", max);
+            rc = -1;
+        }
+    }
+    free(s);
+    fclose(f);
+    if (rc < 0) {
+        free(m.buf);
+        return -1;
+    }
+    if (!m.buf)
+        m.buf = xmalloc(1);
+    m.buf[m.len] = 0;
+    *out = m.buf;
+    *out_len = m.len;
+    return 0;
+}
+
+typedef struct {
+    sb_t *o;
+    uint32_t buf;
+    int cnt;
+} bw_t;
+
+static void putbits(bw_t *w, uint32_t v, int n)
+{
+    w->buf |= v << w->cnt;
+    w->cnt += n;
+    while (w->cnt >= 8) {
+        sb_addc(w->o, (char)(w->buf & 0xff));
+        w->buf >>= 8;
+        w->cnt -= 8;
+    }
+}
+
+/* Huffman codes go most significant bit first */
+static void putcode(bw_t *w, uint32_t code, int len)
+{
+    uint32_t r = 0;
+    for (int i = 0; i < len; i++)
+        r |= ((code >> i) & 1u) << (len - 1 - i);
+    putbits(w, r, len);
+}
+
+static void put_sym(bw_t *w, int sym)
+{
+    if (sym < 144)
+        putcode(w, 0x30u + (uint32_t)sym, 8);
+    else if (sym < 256)
+        putcode(w, 0x190u + (uint32_t)(sym - 144), 9);
+    else if (sym < 280)
+        putcode(w, (uint32_t)(sym - 256), 7);
+    else
+        putcode(w, 0xc0u + (uint32_t)(sym - 280), 8);
+}
+
+static void put_match(bw_t *w, int len, int dist)
+{
+    int i;
+    if (len == 258) {
+        put_sym(w, 285);
+    } else {
+        for (i = 27; LBASE[i] > len; i--)
+            ;
+        put_sym(w, 257 + i);
+        if (LEXT[i])
+            putbits(w, (uint32_t)(len - LBASE[i]), LEXT[i]);
+    }
+    for (i = 29; DBASE[i] > dist; i--)
+        ;
+    putcode(w, (uint32_t)i, 5);
+    if (DEXT[i])
+        putbits(w, (uint32_t)(dist - DBASE[i]), DEXT[i]);
+}
+
+#define HBITS 15
+#define CHAIN 48
+#define DMAX 32768
+#define MMAX 258
+
+void deflate_raw(const void *in, size_t n, char **out, size_t *out_len)
+{
+    const unsigned char *p = in;
+    sb_t o = {0};
+    bw_t w = {&o, 0, 0};
+    int *head = xmalloc(sizeof(int) << HBITS), *prev = n >= 3 ? xmalloc(sizeof(int) * n) : NULL;
+    size_t i = 0;
+
+    for (size_t k = 0; k < (1u << HBITS); k++)
+        head[k] = -1;
+#define HASH(q) ((((unsigned)(q)[0] << 10) ^ ((unsigned)(q)[1] << 5) ^ (q)[2]) & ((1u << HBITS) - 1))
+#define INSERT(at)                                                                                                     \
+    do {                                                                                                               \
+        unsigned h_ = HASH(p + (at));                                                                                  \
+        prev[at] = head[h_];                                                                                           \
+        head[h_] = (int)(at);                                                                                          \
+    } while (0)
+    putbits(&w, 1, 1); /* the last block */
+    putbits(&w, 1, 2); /* fixed codes */
+    while (i < n) {
+        int best = 0, bdist = 0;
+        if (i + 3 <= n) {
+            size_t lim = n - i < MMAX ? n - i : MMAX;
+            int cand = head[HASH(p + i)], chain = CHAIN;
+            while (cand >= 0 && i - (size_t)cand <= DMAX && chain--) {
+                const unsigned char *a = p + cand, *b = p + i;
+                size_t l = 0;
+                if (a[best] == b[best]) /* cannot beat the best without this byte */
+                    while (l < lim && a[l] == b[l])
+                        l++;
+                if ((int)l > best) {
+                    best = (int)l;
+                    bdist = (int)(i - (size_t)cand);
+                    if (l == lim)
+                        break;
+                }
+                cand = prev[cand];
+            }
+        }
+        if (best >= 3) {
+            put_match(&w, best, bdist);
+            for (int k = 0; k < best; k++, i++)
+                if (i + 3 <= n)
+                    INSERT(i);
+        } else {
+            put_sym(&w, p[i]);
+            if (i + 3 <= n)
+                INSERT(i);
+            i++;
+        }
+    }
+#undef INSERT
+#undef HASH
+    put_sym(&w, 256);
+    if (w.cnt)
+        putbits(&w, 0, 8 - w.cnt);
+    free(head);
+    free(prev);
+    if (o.len > n + 5 * (n / 65535 + 1)) { /* it did not shrink: stored blocks instead */
+        o.len = 0;
+        i = 0;
+        do {
+            size_t k = n - i < 65535 ? n - i : 65535;
+            unsigned char hdr[5] = {i + k == n, (unsigned char)k, (unsigned char)(k >> 8), (unsigned char)~k,
+                                    (unsigned char)(~k >> 8)};
+            sb_addn(&o, (const char *)hdr, 5);
+            sb_addn(&o, (const char *)p + i, k);
+            i += k;
+        } while (i < n);
+    }
+    *out_len = o.len;
+    *out = sb_take(&o);
 }

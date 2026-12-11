@@ -49,6 +49,9 @@ enum {
     MSG_CANDIDATES,
     MSG_ENROLL,      /* agent, during enrollment: group, hostname, roles */
     MSG_ERROR,
+    MSG_LOGQ,        /* controller: send these logs to a port of mine (logwire.h) */
+    MSG_LOGBLOCK,    /* agent, on that port: records */
+    MSG_LOGEND,      /* agent, on that port: a source is done */
 };
 
 typedef struct {
