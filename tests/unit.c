@@ -8,6 +8,7 @@
 #include "logwire.h"
 #include "http.h"
 #include "mon.h"
+#include "notify.h"
 #include "session.h"
 #include "apply.h"
 #include "resolve.h"
@@ -15,6 +16,7 @@
 #include "util.h"
 
 #include <errno.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -813,7 +815,7 @@ static void test_mon(void)
     CHECK(mon_state_parse("crit") == MON_CRIT && mon_state_parse("bad") < 0);
 
     /* settings: sorted by path, as node_state gives them */
-    kv_add(&kv, "mon.check[a-tls].http", "https://example.com/");
+    kv_add(&kv, "mon.check[a-ftp].http", "ftp://example.com/");
     kv_add(&kv, "mon.check[health].every", "30s");
     kv_add(&kv, "mon.check[health].expect", "2xx");
     kv_add(&kv, "mon.check[health].http", "http://127.0.0.1/health");
@@ -834,7 +836,7 @@ static void test_mon(void)
     CHECK(n == 2 && !strcmp(v[1].name, "root") && !strcmp(v[1].warn, "80%") && !strcmp(v[1].crit, "90%"));
     CHECK(bad.n == 5);
     if (bad.n == 5) {
-        CHECK(!strncmp(bad.v[0], "a-tls\thttp checks do not speak TLS", 34));
+        CHECK(!strncmp(bad.v[0], "a-ftp\thttp takes a URL", 22));
         CHECK(!strncmp(bad.v[1], "node-silent\t", 12));
         CHECK(!strncmp(bad.v[2], "raid\tcmd takes no warn or crit", 30));
         CHECK(!strncmp(bad.v[3], "two\tboth disk and mem", 21));
@@ -854,8 +856,8 @@ static void test_mon(void)
 
     {
         char tmpl[] = "/tmp/cnc-unit-XXXXXX", *dir = mkdtemp(tmpl), *p;
-        monstate_t w[2] = {{"web[0]", "root", "91%\tused", MON_CRIT, 1000, 2000, MON_AGENT},
-                           {"web[1]", "skew", "", MON_OK, 3, 4, MON_SERVE}}, *r = NULL;
+        monstate_t w[2] = {{"web[0]", "root", "91%\tused", MON_CRIT, 1000, 2000, MON_AGENT, MON_WARN},
+                           {"web[1]", "skew", "", MON_OK, 3, 4, MON_SERVE, MON_OK}}, *r = NULL;
         int nr = -1;
         CHECK(dir != NULL);
         if (!dir)
@@ -865,7 +867,7 @@ static void test_mon(void)
         CHECK(mon_state_write(p, w, 2) == 0);
         CHECK(mon_state_read(p, &r, &nr) == 0 && nr == 2);
         CHECK(nr == 2 && !strcmp(r[0].value, "91% used") && r[0].state == MON_CRIT && r[0].since == 1000 &&
-              r[0].checked == 2000 && !strcmp(r[1].check, "skew") && !strcmp(r[1].value, ""));
+              r[0].checked == 2000 && r[0].notified == MON_WARN && !strcmp(r[1].check, "skew") && !strcmp(r[1].value, ""));
         mon_state_free(r, nr);
         unlink(p);
         rmdir(dir);
@@ -873,32 +875,38 @@ static void test_mon(void)
     }
 }
 
+static int tls;
+#define http_parse_url_t(u, h, p, pa, e) http_parse_url(u, &tls, h, p, pa, e)
+
 static void test_http(void)
 {
     char *host, *port, *path, *err = NULL;
     http_resp_t r;
     const char *raw;
 
-    CHECK(http_parse_url("http://example.com", &host, &port, &path, &err) == 0);
+    CHECK(http_parse_url_t("http://example.com", &host, &port, &path, &err) == 0 && tls == 0);
     CHECK_STR(host, "example.com");
     CHECK_STR(port, "80");
     CHECK_STR(path, "/");
     free(host), free(port), free(path);
-    CHECK(http_parse_url("http://[::1]:8080/a/b?c=d#frag", &host, &port, &path, &err) == 0);
+    CHECK(http_parse_url_t("http://[::1]:8080/a/b?c=d#frag", &host, &port, &path, &err) == 0);
     CHECK_STR(host, "::1");
     CHECK_STR(port, "8080");
     CHECK_STR(path, "/a/b?c=d");
     free(host), free(port), free(path);
-    CHECK(http_parse_url("http://h?x=1", &host, &port, &path, &err) == 0);
+    CHECK(http_parse_url_t("http://h?x=1", &host, &port, &path, &err) == 0);
     CHECK_STR(path, "/?x=1");
     free(host), free(port), free(path);
-    CHECK(http_parse_url("https://h/", &host, &port, &path, &err) < 0);
+    CHECK(http_parse_url_t("https://h/", &host, &port, &path, &err) == 0 && tls == 1);
+    CHECK_STR(port, "443");
+    free(host), free(port), free(path);
+    CHECK(http_parse_url_t("ftp://h/", &host, &port, &path, &err) < 0);
     free(err);
-    CHECK(http_parse_url("http://u:p@h/", &host, &port, &path, &err) < 0);
+    CHECK(http_parse_url_t("http://u:p@h/", &host, &port, &path, &err) < 0);
     free(err);
-    CHECK(http_parse_url("http://h:99999999/", &host, &port, &path, &err) < 0);
+    CHECK(http_parse_url_t("http://h:99999999/", &host, &port, &path, &err) < 0);
     free(err);
-    CHECK(http_parse_url("http://h/a b", &host, &port, &path, &err) < 0);
+    CHECK(http_parse_url_t("http://h/a b", &host, &port, &path, &err) < 0);
     free(err);
     err = NULL;
 
@@ -924,6 +932,134 @@ static void test_http(void)
     free(err);
 }
 
+static void test_notify(void)
+{
+    kvlist_t kv = {0};
+    strv_t bad = {0}, lines = {0};
+    monnotify_t *nv = NULL;
+    unsigned char mac[32];
+    char hex[65], *line, *body, *err = NULL, *v = NULL;
+    int n;
+
+    hmac_sha256("Jefe", 4, "what do ya want for nothing?", 28, mac);
+    for (int i = 0; i < 32; i++)
+        snprintf(hex + 2 * i, 3, "%02x", mac[i]);
+    CHECK_STR(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"); /* RFC 4231, case 2 */
+    {
+        char key[131];
+        memset(key, 0xaa, sizeof key);
+        hmac_sha256(key, sizeof key, "Test Using Larger Than Block-Size Key - Hash Key First", 54, mac);
+        for (int i = 0; i < 32; i++)
+            snprintf(hex + 2 * i, 3, "%02x", mac[i]);
+        CHECK_STR(hex, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"); /* case 6 */
+    }
+
+    kv_add(&kv, "mon.for", "30s");
+    kv_add(&kv, "mon.notify[leak].secret", "hunter2");
+    kv_add(&kv, "mon.notify[leak].webhook", "https://h/");
+    kv_add(&kv, "mon.notify[ops].on", "crit, recover");
+    kv_add(&kv, "mon.notify[ops].secret", "@secret:ops-hook");
+    kv_add(&kv, "mon.notify[ops].webhook", "https://hooks.example.com/cnc?token=x");
+    kv_add(&kv, "mon.notify[slack].format", "slack");
+    kv_add(&kv, "mon.notify[slack].webhook", "https://h/");
+    kv_add(&kv, "mon.notify[wide].webhook", "http://10.0.0.1:8080/");
+    n = mon_notifies(&kv, &nv, &bad);
+    CHECK(n == 2 && bad.n == 2);
+    CHECK(n == 2 && !strcmp(nv[0].name, "ops") && !strcmp(nv[0].secret, "ops-hook") &&
+          nv[0].on == (MON_ON_CRIT | MON_ON_RECOVER) && !strcmp(nv[1].name, "wide") && !strcmp(nv[1].secret, "") &&
+          nv[1].on == (MON_ON_WARN | MON_ON_CRIT | MON_ON_RECOVER));
+    CHECK(bad.n == 2 && !strncmp(bad.v[0], "leak\tsecret takes @secret:NAME", 30) && !strncmp(bad.v[1], "slack\tformat", 12));
+    CHECK(n == 2 && mon_notify_wants(&nv[0], MON_OK, MON_CRIT) && !mon_notify_wants(&nv[0], MON_OK, MON_WARN) &&
+          mon_notify_wants(&nv[0], MON_CRIT, MON_OK) && mon_notify_wants(&nv[0], MON_WARN, MON_CRIT) &&
+          !mon_notify_wants(&nv[0], MON_CRIT, MON_WARN) && !mon_notify_wants(&nv[0], MON_OK, MON_OK));
+    CHECK(mon_for_default(&kv) == 30000);
+    mon_notifies_free(nv, n);
+    free(nv);
+    strv_free(&bad);
+    kvlist_free(&kv);
+    CHECK(mon_for_default(&kv) == MON_FOR_MS);
+
+    line = alert_line("prod", "web[0]", "web-1", "root", MON_OK, MON_CRIT, "93%\tused", 1000, 2000);
+    CHECK(!strncmp(line, "web[0] root ok -> crit (93% used)\t{\"node\": \"prod.web[0]\"", 52));
+    strv_push(&lines, line);
+    strv_push(&lines, alert_line("prod", "db[1]", "db-2", "mysql", MON_CRIT, MON_OK, "active", 3000, 4000));
+    body = notify_body("prod", &lines, 5000);
+    {
+        const char *want = "{\"cluster\": \"prod\", \"time\": 5000, \"text\": \"prod: web[0] root ok -> crit (93% used); "
+                         "db[1] mysql crit -> ok (active)\", \"alerts\": [{\"node\": \"prod.web[0]\", \"host\": \"web-1\", "
+                         "\"check\": \"root\", \"from\": \"ok\", \"to\": \"crit\", \"value\": \"93% used\", \"since\": 1000, "
+                         "\"time\": 2000}, {";
+        CHECK(!strncmp(body, want, strlen(want)));
+    }
+    free(body);
+    {
+        char *site = url_site("https://hooks.example.com:8443/T0K3N/x?y");
+        CHECK_STR(site, "https://hooks.example.com:8443");
+        free(site);
+    }
+
+    {
+        char tmpl[] = "/tmp/cnc-unit-XXXXXX", *store = mkdtemp(tmpl), *ad;
+        monnotify_t one = {"ops", "http://127.0.0.1:1/x", "", "json", MON_ON_CRIT};
+        alertq_t *q = NULL;
+        int nq = -1;
+        struct stat st;
+        CHECK(store != NULL);
+        if (!store)
+            return;
+        ad = xasprintf("%s/alerts", store);
+        mkdir(ad, 0750);
+        CHECK(alertq_list(store, &q, &nq) == 0 && nq == 0);
+        CHECK(alertq_add(store, "prod", &one, lines.v[0], 100, &err) == 0);
+        CHECK(alertq_add(store, "prod", &one, lines.v[1], 50, &err) == 0);
+        CHECK(alertq_list(store, &q, &nq) == 0 && nq == 2);
+        CHECK(nq == 2 && q[0].created == 50 && q[1].created == 100 && !strcmp(q[1].alerts.v[0], lines.v[0]) &&
+              !strcmp(q[0].notify, "ops") && !strcmp(q[0].url, "http://127.0.0.1:1/x") && q[0].attempts == 0);
+        if (nq == 2) {
+            q[0].attempts = 3;
+            q[0].next = 999;
+            free(q[0].error);
+            q[0].error = xstrdup("HTTP 500:\nnope");
+            CHECK(alertq_save(&q[0]) == 0);
+        }
+        alertq_free(q, nq);
+        free(q);
+        CHECK(alertq_list(store, &q, &nq) == 0 && nq == 2 && q[0].attempts == 3 && q[0].next == 999 &&
+              !strcmp(q[0].error, "HTTP 500: nope"));
+        CHECK(nq == 2 && stat(q[0].file, &st) == 0 && (st.st_mode & 0777) == 0600);
+        {
+            int status = 0;
+            body = notify_body("prod", &lines, 5000);
+            CHECK(notify_post(store, "http://127.0.0.1:1/T0K3N", "", body, 5000, &status, &err) < 0 && err &&
+                  !strstr(err, "T0K3N"));
+            free(err);
+            err = NULL;
+            CHECK(notify_post(store, "http://127.0.0.1:1/", "nope", body, 5000, &status, &err) < 0 && err &&
+                  strstr(err, "cnc secret set nope"));
+            free(err);
+            err = NULL;
+            free(body);
+        }
+        alertq_free(q, nq);
+        free(q);
+
+        CHECK(secret_write(store, "../x", "v", &err) < 0);
+        free(err);
+        err = NULL;
+        CHECK(secret_write(store, "ops", "s3cret", &err) == 0);
+        CHECK(secret_read(store, "ops", &v, &err) == 0 && !strcmp(v, "s3cret"));
+        free(v);
+        {
+            char *p = secret_path(store, "ops");
+            CHECK(stat(p, &st) == 0 && (st.st_mode & 0777) == 0600);
+            free(p);
+        }
+        free(ad);
+        rmtree(store);
+    }
+    strv_free(&lines);
+}
+
 int main(void)
 {
     test_sha256();
@@ -940,6 +1076,7 @@ int main(void)
     test_session();
     test_mon();
     test_http();
+    test_notify();
     printf("unit: %d checks, %d failed\n", runs, fails);
     return fails ? 1 : 0;
 }

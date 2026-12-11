@@ -105,3 +105,28 @@ void sha256_hex(const void *data, size_t n, char out[65])
         sprintf(out + 2 * i, "%02x", d[i]);
     out[64] = 0;
 }
+
+void hmac_sha256(const void *key, size_t kl, const void *msg, size_t ml, unsigned char out[32])
+{
+    unsigned char k[64] = {0}, pad[64], inner[32];
+    sha256_t c;
+    if (kl > 64) {
+        sha256_init(&c);
+        sha256_update(&c, key, kl);
+        sha256_final(&c, k);
+    } else if (kl) {
+        memcpy(k, key, kl);
+    }
+    for (int i = 0; i < 64; i++)
+        pad[i] = k[i] ^ 0x36;
+    sha256_init(&c);
+    sha256_update(&c, pad, 64);
+    sha256_update(&c, msg, ml);
+    sha256_final(&c, inner);
+    for (int i = 0; i < 64; i++)
+        pad[i] = k[i] ^ 0x5c;
+    sha256_init(&c);
+    sha256_update(&c, pad, 64);
+    sha256_update(&c, inner, 32);
+    sha256_final(&c, out);
+}

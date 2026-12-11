@@ -238,9 +238,8 @@ static int one_check(const raw_t *r, moncheck_t *k, strv_t *bad)
             kind = f;
         } else if (strcmp(f, "every") && strcmp(f, "timeout") && strcmp(f, "warn") && strcmp(f, "crit") &&
                    strcmp(f, "expect") && strcmp(f, "for")) {
-            /* "for" is the notifier's: how long a state must hold */
             bad_add(bad, r->name, "unknown field %s (a kind: disk mem load svc http tcp haproxy cmd; every, "
-                                  "timeout, warn, crit, expect)", f);
+                                  "timeout, warn, crit, expect, for)", f);
             return -1;
         }
     }
@@ -261,9 +260,8 @@ static int one_check(const raw_t *r, moncheck_t *k, strv_t *bad)
         bad_add(bad, r->name, "load takes 1m, 5m or 15m");
         return -1;
     }
-    if (!strcmp(kind, "http") && strncmp(v, "http://", 7)) {
-        bad_add(bad, r->name, strncmp(v, "https://", 8) ? "http takes a URL, http://HOST[:PORT]/PATH"
-                                                         : "http checks do not speak TLS yet: use http://");
+    if (!strcmp(kind, "http") && strncmp(v, "http://", 7) && strncmp(v, "https://", 8)) {
+        bad_add(bad, r->name, "http takes a URL, http[s]://HOST[:PORT]/PATH");
         return -1;
     }
     if (!strcmp(kind, "tcp") && (!strrchr(v, ':') || !is_int(strrchr(v, ':') + 1))) {
@@ -284,6 +282,14 @@ static int one_check(const raw_t *r, moncheck_t *k, strv_t *bad)
     k->target = xstrdup(v);
     k->every_ms = MON_EVERY_MS;
     k->timeout_ms = MON_TIMEOUT_MS;
+    k->for_ms = -1;
+    if ((v = raw_get(r, "for"))) {
+        k->for_ms = mon_dur_ms(v);
+        if (k->for_ms < 0) {
+            bad_add(bad, r->name, "for = %s: a time, like 0s, 2m or 1h", v);
+            goto fail;
+        }
+    }
     if ((v = raw_get(r, "every"))) {
         ms = mon_dur_ms(v);
         if (ms < 1000) {
@@ -443,6 +449,7 @@ int mon_checks_decode(const uint8_t *b, size_t len, moncheck_t **out)
             k.every_ms = 1000;
         if (k.timeout_ms < 100)
             k.timeout_ms = MON_TIMEOUT_MS;
+        k.for_ms = -1;
         *out = xrealloc(*out, sizeof(moncheck_t) * (size_t)(n + 1));
         (*out)[n++] = k;
     }
@@ -485,19 +492,20 @@ int mon_state_read(const char *path, monstate_t **out, int *n)
     if (!text)
         return errno == ENOENT ? 0 : -1;
     for (char *l = strtok_r(text, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
-        char *f[6];
-        int k = 0, st;
+        char *f[7];
+        int k = 0, st, nt;
         f[k++] = l;
-        for (char *p = l; *p && k < 6; p++)
+        for (char *p = l; *p && k < 7; p++)
             if (*p == '\t') {
                 *p = 0;
                 f[k++] = p + 1;
             }
         if (k < 6 || (st = mon_state_parse(f[2])) < 0)
             continue;
+        nt = k == 7 ? mon_state_parse(f[6]) : -1;
         *out = xrealloc(*out, sizeof(monstate_t) * (size_t)(*n + 1));
         (*out)[*n] = (monstate_t){xstrdup(f[0]), xstrdup(f[1]), xstrdup(f[5]), st, strtoll(f[3], NULL, 10),
-                                  strtoll(f[4], NULL, 10), MON_AGENT};
+                                  strtoll(f[4], NULL, 10), MON_AGENT, nt >= 0 ? nt : st};
         (*n)++;
     }
     free(text);
@@ -510,8 +518,8 @@ int mon_state_write(const char *path, const monstate_t *v, int n)
     int rc;
     for (int i = 0; i < n; i++) {
         char *nd = clean(v[i].node), *ck = clean(v[i].check), *val = clean(v[i].value);
-        sb_addf(&b, "%s\t%s\t%s\t%lld\t%lld\t%s\n", nd, ck, mon_state_name(v[i].state), (long long)v[i].since,
-                (long long)v[i].checked, val);
+        sb_addf(&b, "%s\t%s\t%s\t%lld\t%lld\t%s\t%s\n", nd, ck, mon_state_name(v[i].state), (long long)v[i].since,
+                (long long)v[i].checked, val, mon_state_name(v[i].notified));
         free(nd);
         free(ck);
         free(val);
@@ -529,4 +537,149 @@ void mon_state_free(monstate_t *v, int n)
         free(v[i].value);
     }
     free(v);
+}
+
+/* ---- notifiers ---- */
+
+int mon_secret_name_ok(const char *s)
+{
+    if (!*s || strlen(s) > 64 || *s == '.')
+        return 0;
+    for (; *s; s++)
+        if (!isalnum((unsigned char)*s) && !strchr("-_.", *s))
+            return 0;
+    return 1;
+}
+
+static int one_notify(const raw_t *r, monnotify_t *n, strv_t *bad)
+{
+    const char *v;
+    memset(n, 0, sizeof *n);
+    for (int i = 0; i < r->f.n; i++)
+        if (strcmp(r->f.v[i], "webhook") && strcmp(r->f.v[i], "on") && strcmp(r->f.v[i], "secret") &&
+            strcmp(r->f.v[i], "format")) {
+            bad_add(bad, r->name, "unknown field %s (webhook, on, secret, format)", r->f.v[i]);
+            return -1;
+        }
+    v = raw_get(r, "webhook");
+    if (!v || (strncmp(v, "http://", 7) && strncmp(v, "https://", 8))) {
+        bad_add(bad, r->name, "webhook takes a URL, http[s]://HOST[:PORT]/PATH");
+        return -1;
+    }
+    n->url = xstrdup(v);
+    n->on = MON_ON_WARN | MON_ON_CRIT | MON_ON_RECOVER;
+    if ((v = raw_get(r, "on"))) {
+        strv_t w = strv_split(v, ',');
+        n->on = 0;
+        for (int i = 0; i < w.n; i++) {
+            char *t = trim(w.v[i]);
+            if (!strcmp(t, "warn"))
+                n->on |= MON_ON_WARN;
+            else if (!strcmp(t, "crit"))
+                n->on |= MON_ON_CRIT;
+            else if (!strcmp(t, "recover"))
+                n->on |= MON_ON_RECOVER;
+            else if (*t) {
+                bad_add(bad, r->name, "on = %s: a list of warn, crit, recover", v);
+                strv_free(&w);
+                goto fail;
+            }
+        }
+        strv_free(&w);
+        if (!n->on) {
+            bad_add(bad, r->name, "on = %s: a list of warn, crit, recover", v);
+            goto fail;
+        }
+    }
+    v = raw_get(r, "secret");
+    if (v && (strncmp(v, "@secret:", 8) || !mon_secret_name_ok(v + 8))) {
+        /* a secret in a setting would be in the journal, in backups and in every plan */
+        bad_add(bad, r->name, "secret takes @secret:NAME (set the value with cnc secret set NAME)");
+        goto fail;
+    }
+    n->secret = xstrdup(v ? v + 8 : "");
+    v = raw_get(r, "format");
+    if (v && strcmp(v, "json")) {
+        bad_add(bad, r->name, "format = %s: only json yet", v);
+        goto fail;
+    }
+    n->format = xstrdup("json");
+    n->name = xstrdup(r->name);
+    return 0;
+fail:
+    mon_notifies_free(n, 1);
+    memset(n, 0, sizeof *n);
+    return -1;
+}
+
+int mon_notifies(const kvlist_t *st, monnotify_t **out, strv_t *bad)
+{
+    raw_t *r = NULL;
+    int nr = 0, n = 0;
+    *out = NULL;
+    for (int i = 0; i < st->n; i++) {
+        const char *p = st->v[i].path, *close;
+        char *name;
+        int j;
+        if (strncmp(p, "mon.notify[", 11) || !(close = strchr(p + 11, ']')))
+            continue;
+        name = xstrndup(p + 11, (size_t)(close - p - 11));
+        if (close[1] != '.' || !close[2] || strchr(close + 2, '.') || !name_ok(name)) {
+            bad_add(bad, name, "%s: a notifier is mon.notify[NAME].FIELD, NAME letters, digits and - _ . : @", p);
+            free(name);
+            continue;
+        }
+        for (j = 0; j < nr; j++)
+            if (!strcmp(r[j].name, name))
+                break;
+        if (j == nr) {
+            r = xrealloc(r, sizeof(raw_t) * (size_t)(nr + 1));
+            memset(&r[nr], 0, sizeof(raw_t));
+            r[nr++].name = name;
+        } else {
+            free(name);
+        }
+        strv_push(&r[j].f, xstrdup(close + 2));
+        strv_push(&r[j].v, xstrdup(st->v[i].value ? st->v[i].value : ""));
+    }
+    if (nr)
+        *out = xcalloc((size_t)nr, sizeof(monnotify_t));
+    for (int j = 0; j < nr; j++) {
+        if (one_notify(&r[j], &(*out)[n], bad) == 0)
+            n++;
+        free(r[j].name);
+        strv_free(&r[j].f);
+        strv_free(&r[j].v);
+    }
+    free(r);
+    return n;
+}
+
+void mon_notifies_free(monnotify_t *v, int n)
+{
+    for (int i = 0; i < n; i++) {
+        free(v[i].name);
+        free(v[i].url);
+        free(v[i].secret);
+        free(v[i].format);
+    }
+}
+
+int64_t mon_for_default(const kvlist_t *st)
+{
+    for (int i = 0; i < st->n; i++)
+        if (!strcmp(st->v[i].path, "mon.for")) {
+            int64_t ms = mon_dur_ms(st->v[i].value);
+            return ms >= 0 ? ms : MON_FOR_MS;
+        }
+    return MON_FOR_MS;
+}
+
+int mon_notify_wants(const monnotify_t *n, int from, int to)
+{
+    if (from == to)
+        return 0;
+    if (to == MON_OK)
+        return (n->on & MON_ON_RECOVER) != 0;
+    return (n->on & (to == MON_CRIT ? MON_ON_CRIT : MON_ON_WARN)) != 0;
 }
