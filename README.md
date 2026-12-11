@@ -193,6 +193,23 @@ step's result goes into the log. A balancer without an agent gets the config
 change only. The agent finds the runtime socket at `CNCD_HAPROXY_SOCK`
 (default `/run/haproxy/admin.sock`, which needs `stats socket ... level admin`).
 
+### Rolling apply
+
+```sh
+cnc apply app --rolling 2 --canary 1 --pause 10m        # the batches, and what changes
+cnc apply app --rolling 2 --canary 1 --pause 10m -i
+```
+
+The nodes with something to apply go in batches: the first `--canary` nodes,
+then `--rolling N` at a time, with `--pause` between batches. Before its
+batch, a node behind a load balancer front is drained there at runtime (the
+same step as `cnc maint`, without changing the config). After the batch it is
+made ready, which waits for HAProxy's health check: that is the gate. A failed
+drain, apply or health check stops the rollout. The nodes not reached keep
+their changes pending, and `cnc status` shows them. Each batch is its own record
+in the log. Nodes in maintenance stay out of their balancers. `--no-drain`
+skips the balancers.
+
 ## The store
 
 `$CNC_HOME/<cluster>/journal` (default `/var/lib/cnc`) is an append-only text
@@ -214,7 +231,7 @@ token for enrollment), then framed, typed messages with TLV bodies
 The agent enrolls, reports facts, reads values, completes addresses and
 applies changes over it (`cnc serve`, `cncd`). Load balancer fronts become
 HAProxy config, and `cnc maint` / `cnc ready` drain nodes through HAProxy's
-runtime API.
+runtime API. `cnc apply --rolling N` rolls changes out in batches, draining
+each batch from its balancers and gating on their health checks.
 
-Next: rolling apply (`--rolling N`, canaries, health gates), then node
-replacement.
+Next: hardware changes (`cnc replace`, `cnc bind`).
