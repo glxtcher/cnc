@@ -939,7 +939,9 @@ show stat" cat "$CNC_HOME/haproxy.log"
     fails "fetch with a node failing exits non-zero" f analyse fetch
     f rm 'web.logs.source[app].path' -i >/dev/null
     # following: what is written from now on, through rotation and copytruncate, merged by time
-    now() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
+    # times set apart by a fixed step from one start, not read from the clock at each write:
+    # on a busy machine a slow date would put them out of the order they were written in
+    at() { python3 -c "import datetime as d; print(d.datetime.fromtimestamp($base + $1 / 1000, d.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z')"; }
     wait_for() { # FILE TEXT: up to 10 s
         for i in $(seq 1 50); do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.2; done
         return 1
@@ -947,19 +949,18 @@ show stat" cat "$CNC_HOME/haproxy.log"
     "$CNC" -c farm analyse follow db >"$CNC_HOME/follow.out" 2>"$CNC_HOME/follow.err" &
     fp=$!
     sleep 1.5
-    echo "$(now) INFO live one" >>"$node/var/log/app/app.log"
-    sleep 0.1
-    echo "$(now) INFO worker live" >>"$node/var/log/app/worker.log"
-    sleep 0.1
-    printf '%s ERROR live two\n  at frame 1\n' "$(now)" >>"$node/var/log/app/app.log"
+    base=$(python3 -c 'import time; print(time.time())')
+    echo "$(at 0) INFO live one" >>"$node/var/log/app/app.log"
+    echo "$(at 100) INFO worker live" >>"$node/var/log/app/worker.log"
+    printf '%s ERROR live two\n  at frame 1\n' "$(at 200)" >>"$node/var/log/app/app.log"
     sleep 0.8
     mv "$node/var/log/app/app.log" "$node/var/log/app/app.log-20261211"
-    echo "$(now) INFO after the rename" >"$node/var/log/app/app.log"
+    echo "$(at 1000) INFO after the rename" >"$node/var/log/app/app.log"
     sleep 0.8
     : >"$node/var/log/app/worker.log"
-    echo "$(now) WARN worker after copytruncate" >>"$node/var/log/app/worker.log"
+    echo "$(at 1800) WARN worker after copytruncate" >>"$node/var/log/app/worker.log"
     sleep 0.8
-    printf '%s INFO half' "$(now)" >>"$node/var/log/app/app.log"
+    printf '%s INFO half' "$(at 2600)" >>"$node/var/log/app/app.log"
     sleep 0.6
     printf ' a line\n' >>"$node/var/log/app/app.log"
     if wait_for "$CNC_HOME/follow.out" "half a line"; then ok; else bad "follow shows a line written in two parts"; cat "$CNC_HOME/follow.err" >&2; fi
