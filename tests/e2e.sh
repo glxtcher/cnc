@@ -681,7 +681,7 @@ contains "logs -f" "unknown agent key" cat "$CNC_HOME/follow.out"
 if command -v python3 >/dev/null 2>&1; then
     jexpect "json logs" "True" "any(x['status'] == 'failed' and 'unknown agent key' in x['event'] for x in d)" f logs -o json
     jexpect "json logs --failed" "failed" "set(x['status'] for x in d).pop()" f logs --failed -o json
-    jexpect "json agents: revoked has no key" "web-1 None" "d[0]['host'], d[0]['key']" f agents web -o json
+    jexpect "json agents: revoked has no key" "web-1 None none" "d[0]['host'], d[0]['key'], d[0]['status']" f agents web -o json
     expect "empty json" "[]" f logs 10.9.9.8 -o json
     timeout 3 "$CNC" -c farm logs -f -o json > "$CNC_HOME/follow.json" 2>&1 &
     sleep 0.5
@@ -732,10 +732,11 @@ EOF
         "$CNCD" run 2>"$CNC_HOME/agent1.log" &
     agent=$!
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        f agents db | grep -q ' yes ' && break
+        f agents db | grep -q ' up ' && break
         sleep 0.2
     done
-    contains "agent online" " yes " f agents db
+    contains "agent up" " up " f agents db
+    contains "agent up, json" '"status": "up"' f agents db -o json
     f set db.nginx.worker_processes 4 -i >/dev/null
     f set db.nginx.http.server[example.com].listen 80 -i >/dev/null
     f set db[0].sysctl.vm.swappiness 10 -i >/dev/null
@@ -1166,6 +1167,7 @@ s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b'set serve
     for i in $(seq 1 50); do f mon db --failed | grep -q ' raid ' && break; sleep 0.2; done
     sleep 1
     expect "quiet in maintenance" "$n0" sh -c "wc -l <\"$CNC_HOME/hook.log\""
+    contains "agent in maintenance" " maint " f agents db
     f ready db[0] -i >/dev/null 2>&1
     for i in $(seq 1 50); do [ "$(wc -l <"$CNC_HOME/hook.log")" -gt "$n0" ] && break; sleep 0.2; done
     contains "posted once ready" "raid ok -> crit" sh -c "tail -1 \"$CNC_HOME/hook.log\""
@@ -1255,7 +1257,8 @@ print('no alert')" "$CNC_HOME/hook.log"
     contains "server down" "cnc serve is not running" f plan db
     contains "mon with the server down" "cnc serve is not running: these are the states it saw last" f mon db
     contains "drift with the server down" "cannot check: cnc serve is not running" f drift db
-    contains "online unknown" "(online is ?" f agents
+    contains "status unknown" "(status is unknown" f agents
+    contains "status unknown, json" '"status": "unknown"' f agents db -o json
     [ -f "$CNC_HOME/farm/agents/db.0.pub" ] || bad "db[0] has a key before replace"
     contains "replace an enrolled node" "cncd enroll " env CNC_TOKEN_TTL=60 "$CNC" -c farm replace db[0] --with db-9 -i
     [ -f "$CNC_HOME/farm/agents/db.0.pub" ] && bad "replace left the old agent key"

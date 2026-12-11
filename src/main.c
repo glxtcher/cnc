@@ -94,7 +94,9 @@ static const char *usage_text =
     "  enroll GROUP HOST [--role A,B]     add the node if it is new, and print the one-time\n"
     "                                     'cncd enroll' line that binds its agent to it\n"
     "  revoke NODE                        forget the node's agent key; it must enroll again\n"
-    "  agents [NODES]                     enrolled keys, online now, last contact, number of facts\n"
+    "  agents [NODES]                     enrolled keys, status, last contact, number of facts:\n"
+    "                                     none, maint, applying, silent, up, down (unknown\n"
+    "                                     while cnc serve is not running)\n"
     "  logs [NODE|PEER] [--failed] [--since T] [-f]\n"
     "                                     what cnc serve saw: connections, enrollments, facts,\n"
     "                                     failed handshakes (kept apart from the change log)\n"
@@ -4457,20 +4459,61 @@ static int cmd_restore(const opts_t *o)
     return 0;
 }
 
+/* in the batch of a rolling apply: $store/alerts/quiet/NODE holds an expiry in ms */
+static int in_rolling(const char *store, const char *nn, int64_t now)
+{
+    char *p = xasprintf("%s/alerts/quiet/%s", store, nn), *t = read_file(p, NULL);
+    int q = t && strtoll(t, NULL, 10) > now;
+    free(t);
+    free(p);
+    return q;
+}
+
+/* one word for an agent, the first that holds: none (no key), maint, applying (a rolling apply's
+ * batch), silent (node-silent crit), up, down; unknown while cnc serve is not running */
+static const char *agent_status(store_t *s, node_t *nd, const char *nn, int has_key, int serving,
+                                const strv_t *online, const monstate_t *mv, int nmv, int64_t now)
+{
+    if (!has_key)
+        return "none";
+    if (in_maint(&s->c, nd))
+        return "maint";
+    if (in_rolling(s->dir, nn, now))
+        return "applying";
+    if (!serving)
+        return "unknown";
+    if (strv_find(online, nn) < 0)
+        return "down";
+    for (int i = 0; i < nmv; i++)
+        if (!strcmp(mv[i].node, nn) && !strcmp(mv[i].check, "node-silent"))
+            return mv[i].state == MON_CRIT ? "silent" : "up";
+    return "up";
+}
+
 static int cmd_agents(const opts_t *o, const char *cluster)
 {
     store_t s;
     int *idx = NULL, n;
 
     strv_t online = {0};
-    int serving;
+    int serving, nmv = 0;
+    monstate_t *mv = NULL;
+    char *mp;
+    struct timespec tnow;
+    int64_t now;
 
     store_open(&s, cluster, 0);
     n = pick_nodes(&s, o, &idx);
     sb_t js = {0};
     serving = ctl_online(s.dir, &online) == 0;
+    mp = mon_state_path(s.dir);
+    if (mon_state_read(mp, &mv, &nmv) < 0)
+        nmv = 0, mv = NULL; /* no silent then; the rest still holds */
+    free(mp);
+    clock_gettime(CLOCK_REALTIME, &tnow);
+    now = (int64_t)tnow.tv_sec * 1000 + tnow.tv_nsec / 1000000;
     if (!o->json)
-        printf("%-24s %-14s %-17s %-7s %-34s %s\n", "NODE", "HOST", "KEY", "ONLINE", "LAST CONTACT", "FACTS");
+        printf("%-24s %-14s %-17s %-10s %-34s %s\n", "NODE", "HOST", "KEY", "STATUS", "LAST CONTACT", "FACTS");
     for (int i = 0; i < n; i++) {
         node_t *nd = &s.c.nodes[idx[i]];
         uint8_t k[32];
@@ -4495,15 +4538,14 @@ static int cmd_agents(const opts_t *o, const char *cluster)
         if (o->json) {
             /* the whole key; last contact as "unix-seconds peer" from the agent's seen file */
             char *nn = node_name(nd), facts[24], at[24], *from = seen ? strchr(seen, ' ') : NULL;
-            json_obj(&js, 7, "node", name, "host", nd->host, "key", has_key ? kh : NULL, "online",
-                     !serving ? "\001null" : strv_find(&online, nn) >= 0 ? "\001true" : "\001false",
-                     "last_contact", seen ? json_num(at, strtol(seen, NULL, 10)) : "\001null", "from",
+            json_obj(&js, 7, "node", name, "host", nd->host, "key", has_key ? kh : NULL, "status",
+                     agent_status(&s, nd, nn, has_key, serving, &online, mv, nmv, now), "last_contact", seen ? json_num(at, strtol(seen, NULL, 10)) : "\001null", "from",
                      from ? trim(from) : NULL, "facts", json_num(facts, nd->fact_paths.n));
             free(nn);
         } else {
             char *nn = node_name(nd);
-            printf("%-24s %-14s %-17s %-7s %-34s %d\n", name, nd->host, kh,
-                   !serving ? "?" : strv_find(&online, nn) >= 0 ? "yes" : "no", when, nd->fact_paths.n);
+            printf("%-24s %-14s %-17s %-10s %-34s %d\n", name, nd->host, kh,
+                   agent_status(&s, nd, nn, has_key, serving, &online, mv, nmv, now), when, nd->fact_paths.n);
             free(nn);
         }
         free(name);
@@ -4513,8 +4555,9 @@ static int cmd_agents(const opts_t *o, const char *cluster)
     if (o->json)
         json_end(&js);
     else if (!serving)
-        printf("\n(online is ? while cnc serve is not running)\n");
+        printf("\n(status is unknown while cnc serve is not running)\n");
     strv_free(&online);
+    mon_state_free(mv, nmv);
     free(idx);
     store_close(&s);
     return 0;
