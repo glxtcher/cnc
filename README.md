@@ -230,6 +230,23 @@ refuses a NIC that another purpose already uses, and removes the other kind of
 binding (`.dev` for a MAC, `.mac` for a name). New disks or more memory need no
 command: they arrive as fact changes in the log and re-plan what uses them.
 
+### Config file versions
+
+Each config file cnc writes on a node gets a version, `MAJOR.MINOR.PATCH`,
+bumped by every apply that changes it. The first one is `1.0.0`. A setting
+removed, or a change that needs a restart, makes it MAJOR. A setting added
+makes it MINOR, and a changed value PATCH. A node with an agent gets the new
+version only once the agent has written the file.
+
+```sh
+cnc versions app                                  # the current version of each file
+cnc versions app[2] -v                            # every version, with its record and time
+cnc diff app[2] /etc/nginx/nginx.conf 1.4.0 2.0.0 # what changed; the second defaults to the current
+```
+
+The apply's line in the log names the new versions. Every version's content
+is kept under `$CNC_HOME/<cluster>/blobs/` by its sha256.
+
 ## Output
 
 `cnc log` prints one line per change, newest first, in local time, and always

@@ -260,6 +260,18 @@ vm.swappiness = 10" cat "$sim/app.1/etc/sysctl.d/90-cnc.conf"
     case $out in *worker_processes\ 4*) bad "rm not applied"; echo "$out" >&2 ;; *) ok ;; esac
     case $out in *"worker_connections 512"*) ok ;; *) bad "hand edit lost"; echo "$out" >&2 ;; esac
     contains "apply in log" "cache[0] ok: layers: redis,varnish" l log cache
+    # each file cnc wrote has a version: a setting removed is MAJOR
+    contains "versions" "/etc/nginx/nginx.conf                    2.0.0" l versions app[1]
+    contains "versions -v" "/etc/nginx/nginx.conf                    1.0.0" l versions app[1] -v
+    contains "first version of a host file" "/etc/sysctl.d/90-cnc.conf                1.0.0" l versions app[1]
+    contains "versions in the log" "versions: /etc/nginx/nginx.conf 2.0.0" l log app[1]
+    contains "diff between versions" "-worker_processes 4;" l diff app[1] /etc/nginx/nginx.conf 1.0.0
+    contains "diff labels" "+++ /etc/nginx/nginx.conf 2.0.0" l diff app[1] /etc/nginx/nginx.conf 1.0.0 2.0.0
+    fails "diff of an unknown version" l diff app[1] /etc/nginx/nginx.conf 9.9.9
+    l set app.nginx.http.server[example.com].listen 81 -i >/dev/null
+    contains "a changed value is PATCH" "/etc/nginx/nginx.conf 2.0.0 -> 2.0.1" l apply app[1] -i
+    l set app.nginx.http.server[example.com].root /srv -i >/dev/null
+    contains "an added setting is MINOR" "/etc/nginx/nginx.conf 2.0.1 -> 2.1.0" l apply app[1] -i
     l rm app[0].net.vpc.mac -i >/dev/null
     contains "net without binding fails" "neither .mac nor .dev" l apply app[0] -i
     contains "failed layer stays pending" "settings" l status app[0]
@@ -508,6 +520,9 @@ EOF
     out=$(f apply db -i 2>&1)
     case $out in *"0 failed"*) ok ;; *) bad "apply after drift"; echo "$out" >&2 ;; esac
     contains "applied after drift" "worker_processes 8;" cat "$node/etc/nginx/nginx.conf"
+    expect "versions through the agent" "farm.db[0] db-1
+  /etc/nginx/nginx.conf                    1.0.1
+  /etc/sysctl.d/90-cnc.conf                1.0.0" sh -c "\"$CNC\" -c farm versions db | cut -c1-49 | sed 's/ *$//'"
     contains "drift kept" "# changed meanwhile" cat "$node/etc/nginx/nginx.conf"
 
     # maintenance through the agent: drained at runtime, then disabled in the config
