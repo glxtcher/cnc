@@ -938,6 +938,48 @@ show stat" cat "$CNC_HOME/haproxy.log"
     case $out in *"worker three"*) ok ;; *) bad "fetch goes on past a node without an agent"; echo "$out" >&2 ;; esac
     fails "fetch with a node failing exits non-zero" f analyse fetch
     f rm 'web.logs.source[app].path' -i >/dev/null
+    # following: what is written from now on, through rotation and copytruncate, merged by time
+    now() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
+    wait_for() { # FILE TEXT: up to 10 s
+        for i in $(seq 1 50); do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.2; done
+        return 1
+    }
+    "$CNC" -c farm analyse follow db >"$CNC_HOME/follow.out" 2>"$CNC_HOME/follow.err" &
+    fp=$!
+    sleep 1.5
+    echo "$(now) INFO live one" >>"$node/var/log/app/app.log"
+    sleep 0.1
+    echo "$(now) INFO worker live" >>"$node/var/log/app/worker.log"
+    sleep 0.1
+    printf '%s ERROR live two\n  at frame 1\n' "$(now)" >>"$node/var/log/app/app.log"
+    sleep 0.8
+    mv "$node/var/log/app/app.log" "$node/var/log/app/app.log-20261211"
+    echo "$(now) INFO after the rename" >"$node/var/log/app/app.log"
+    sleep 0.8
+    : >"$node/var/log/app/worker.log"
+    echo "$(now) WARN worker after copytruncate" >>"$node/var/log/app/worker.log"
+    sleep 0.8
+    printf '%s INFO half' "$(now)" >>"$node/var/log/app/app.log"
+    sleep 0.6
+    printf ' a line\n' >>"$node/var/log/app/app.log"
+    if wait_for "$CNC_HOME/follow.out" "half a line"; then ok; else bad "follow shows a line written in two parts"; cat "$CNC_HOME/follow.err" >&2; fi
+    kill $fp 2>/dev/null
+    wait $fp 2>/dev/null
+    out=$(cat "$CNC_HOME/follow.out")
+    case $out in
+    *"[db-1] [app] "*"INFO live one"*"worker live"*"ERROR live two
+  at frame 1"*"after the rename"*"worker after copytruncate"*"INFO half a line"*) ok ;;
+    *) bad "follow, in order, through rotation and copytruncate"; echo "$out" >&2 ;;
+    esac
+    case $out in *rotated*|*five*) bad "follow starts from now" ;; *) ok ;; esac
+    "$CNC" -c farm analyse follow db --source app --since 2026-12-11T04:00:04Z -o json >"$CNC_HOME/follow.json" 2>&1 &
+    fp=$!
+    wait_for "$CNC_HOME/follow.json" "half a line" && ok || bad "follow --since reads what came before"
+    kill $fp 2>/dev/null
+    wait $fp 2>/dev/null
+    got=$(python3 -c "import json; rs = [json.loads(l) for l in open('$CNC_HOME/follow.json')]; print(rs[0]['text'].split()[-1], rs[-1]['text'].split()[-1], len(rs))" 2>&1)
+    [ "$got" = "five line 5" ] && ok || { bad "follow -o json: a JSON object a line"; echo "$got" >&2; cat "$CNC_HOME/follow.json" >&2; }
+    contains "follow has no until" "--until does not go with follow" f analyse follow db --until 1h
     for k in farm.analyse.ports 'db.logs.source[app].path' 'db.logs.source[app].redact' 'db.logs.source[worker].path' \
         'db.logs.source[worker].service' 'db.logs.source[gone].path'; do
         f rm "$k" -i >/dev/null

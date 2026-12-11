@@ -157,6 +157,8 @@ void logq_encode(const logq_t *q, tlv_t *t)
     tlv_add_u32(t, 6, (uint32_t)q->min_level);
     if (q->grep)
         tlv_add_str(t, 7, q->grep);
+    if (q->follow)
+        tlv_add_u32(t, 8, 1);
 }
 
 static int64_t get_ms(const uint8_t *b, size_t l, uint8_t tag)
@@ -200,6 +202,7 @@ int logq_decode(const uint8_t *body, size_t len, logq_t *q, char **err)
     q->until = get_ms(body, len, 5);
     q->min_level = (int)tlv_get_u32(body, len, 6, 0);
     q->grep = tlv_get_str(body, len, 7, 0);
+    q->follow = tlv_get_u32(body, len, 8, 0) == 1;
     return 0;
 }
 

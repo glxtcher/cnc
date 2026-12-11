@@ -72,6 +72,8 @@ static const char *usage_text =
     "                                     --level L --grep RE --ports RANGE (else analyse.ports)\n"
     "  analyse [-s NAME]                  a shell on an analysis session (pulled logs, kept)\n"
     "  analyse pull [NODES]               pull into the session; filters as for fetch\n"
+    "  analyse follow [NODES]             live, merged by time (records wait 2 s for slower\n"
+    "                                     nodes); --since T for what came before; -o json: lines\n"
     "  analyse show|export [NODES]        the session merged (export: JSON); --since --until\n"
     "                                     --level --grep --source -o json\n"
     "  analyse grep RE | around TIME [SPAN] | count [by host,service,...] [per 1m]\n"
@@ -3004,7 +3006,8 @@ static void rec_print(recout_t *ro, const char *node, const char *host, const ch
     if (ro->json) {
         sb_t b = {0};
         char *t = xstrndup(r->text, r->len);
-        sb_add(&b, ro->n ? ",\n  " : "[\n  ");
+        if (ro->json == 1)
+            sb_add(&b, ro->n ? ",\n  " : "[\n  ");
         sb_addf(&b, "{\"ms\": %lld, \"node\": ", (long long)r->ms);
         json_str(&b, node);
         sb_add(&b, ", \"host\": ");
@@ -3019,7 +3022,8 @@ static void rec_print(recout_t *ro, const char *node, const char *host, const ch
         json_str(&b, t);
         sb_add(&b, ", \"file\": ");
         json_str(&b, files && r->file >= 0 && r->file < files->n ? files->v[r->file] : NULL);
-        sb_addf(&b, ", \"offset\": %llu, \"seq\": %llu}", (unsigned long long)r->offset, (unsigned long long)r->seq);
+        sb_addf(&b, ", \"offset\": %llu, \"seq\": %llu}%s", (unsigned long long)r->offset,
+                (unsigned long long)r->seq, ro->json == 2 ? "\n" : "");
         fputs(b.s, stdout);
         sb_free(&b);
         free(t);
@@ -3033,7 +3037,7 @@ static void rec_print(recout_t *ro, const char *node, const char *host, const ch
 
 static void rec_end(recout_t *ro)
 {
-    if (ro->json)
+    if (ro->json == 1)
         fputs(ro->n ? "\n]\n" : "[]\n", stdout);
     fflush(stdout);
 }
@@ -3314,6 +3318,195 @@ static int analyse_fetch(const opts_t *o, const char *cluster)
     pullset_free(&p);
     store_close(&s);
     return failed ? 1 : 0;
+}
+
+/* ---- follow: live, merged by time ---- */
+
+#define FOLLOW_HOLD_MS 2000 /* a record waits until every node has reported this much past it */
+
+typedef struct {
+    int64_t ms;
+    uint64_t seq, offset;
+    uint32_t rank, len;
+    int32_t file;
+    uint16_t node, src;
+    uint8_t level;
+    char *text;
+} hrec_t;
+
+typedef struct {
+    pullset_t *p;
+    uint32_t **rank;
+    int64_t *wm;
+    unsigned char *told;
+    hrec_t *h;
+    size_t n, cap;
+    recout_t ro;
+} follow_t;
+
+static int hrec_less(const hrec_t *x, const hrec_t *y)
+{
+    if (x->ms != y->ms)
+        return x->ms < y->ms;
+    if (x->rank != y->rank)
+        return x->rank < y->rank;
+    return x->seq < y->seq;
+}
+
+static void hpush(follow_t *f, hrec_t r)
+{
+    size_t i;
+    if (f->n == f->cap) {
+        f->cap = f->cap ? f->cap * 2 : 1024;
+        f->h = xrealloc(f->h, sizeof *f->h * f->cap);
+    }
+    i = f->n++;
+    while (i && hrec_less(&r, &f->h[(i - 1) / 2])) {
+        f->h[i] = f->h[(i - 1) / 2];
+        i = (i - 1) / 2;
+    }
+    f->h[i] = r;
+}
+
+static hrec_t hpop(follow_t *f)
+{
+    hrec_t top = f->h[0], last = f->h[--f->n];
+    size_t i = 0;
+    for (;;) {
+        size_t l = 2 * i + 1, r = l + 1, s = i;
+        const hrec_t *sv = &last;
+        if (l < f->n && hrec_less(&f->h[l], sv)) {
+            s = l;
+            sv = &f->h[l];
+        }
+        if (r < f->n && hrec_less(&f->h[r], sv))
+            s = r;
+        if (s == i)
+            break;
+        f->h[i] = f->h[s];
+        i = s;
+    }
+    if (f->n)
+        f->h[i] = last;
+    return top;
+}
+
+static int follow_rec(void *ctx, pullnode_t *nd, int src, const logrec_t *r)
+{
+    follow_t *f = ctx;
+    hrec_t x;
+    x.ms = r->ms;
+    x.seq = r->seq;
+    x.offset = r->offset;
+    x.file = r->file;
+    x.level = (uint8_t)r->level;
+    x.node = (uint16_t)(nd - f->p->nodes);
+    x.src = (uint16_t)src;
+    x.rank = f->rank[x.node][src];
+    x.len = (uint32_t)r->len;
+    x.text = xstrndup(r->text, r->len);
+    hpush(f, x);
+    return 0;
+}
+
+/* prints what every node that is still there has reported past */
+static void follow_release(follow_t *f, int all)
+{
+    int64_t low = INT64_MAX;
+    int active = 0;
+    for (int i = 0; i < f->p->n; i++) {
+        pullnode_t *nd = &f->p->nodes[i];
+        if (nd->done && nd->err && !f->told[i]) {
+            fprintf(stderr, "%s %s: %s\n", f->p->names[i], nd->host, nd->err);
+            f->told[i] = 1;
+        }
+        if (nd->done || !nd->nsrc)
+            continue;
+        active++;
+        if (f->wm[i] < low)
+            low = f->wm[i];
+    }
+    if (!active)
+        all = 1;
+    while (f->n && (all || f->h[0].ms <= low - FOLLOW_HOLD_MS)) {
+        hrec_t x = hpop(f);
+        pullnode_t *nd = &f->p->nodes[x.node];
+        logrec_t r = {0};
+        r.ms = x.ms;
+        r.level = x.level;
+        r.text = x.text;
+        r.len = x.len;
+        r.file = x.file;
+        r.offset = x.offset;
+        r.seq = x.seq;
+        rec_print(&f->ro, f->p->names[x.node], nd->host, nd->src[x.src].service, nd->src[x.src].name,
+                  &nd->files[x.src], &r);
+        free(x.text);
+    }
+    fflush(stdout);
+}
+
+static void follow_beat(void *ctx, pullnode_t *nd, int64_t ms)
+{
+    follow_t *f = ctx;
+    int i = (int)(nd - f->p->nodes);
+    if (ms > f->wm[i])
+        f->wm[i] = ms;
+    follow_release(f, 0);
+}
+
+static int analyse_follow(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    pullset_t p;
+    follow_t f;
+    rankkey_t *keys;
+    char *err = NULL;
+    int nkeys = 0, down;
+
+    memset(&f, 0, sizeof f);
+    if (o->until)
+        die("--until does not go with follow: it runs until you stop it (^C)");
+    store_open(&s, cluster, 0);
+    pullset_make(o, &s, o->args.n >= 3 ? o->args.v[2] : NULL, &p);
+    if (!o->since) { /* from now on, unless asked for what came before */
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        p.q.since = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    }
+    f.p = &p;
+    f.ro.json = o->json;
+    f.wm = xcalloc((size_t)p.n + 1, sizeof *f.wm);
+    f.told = xcalloc((size_t)p.n + 1, 1);
+    f.rank = xcalloc((size_t)p.n + 1, sizeof *f.rank);
+    for (int i = 0; i < p.n; i++) {
+        f.rank[i] = xcalloc((size_t)p.nodes[i].nsrc + 1, sizeof **f.rank);
+        nkeys += p.nodes[i].nsrc;
+    }
+    keys = xcalloc((size_t)nkeys + 1, sizeof *keys);
+    nkeys = 0;
+    for (int i = 0; i < p.n; i++)
+        for (int k = 0; k < p.nodes[i].nsrc; k++)
+            keys[nkeys++] = (rankkey_t){p.nodes[i].host, p.nodes[i].src[k].service, i, k};
+    qsort(keys, (size_t)nkeys, sizeof *keys, rankkey_cmp);
+    for (int r = 0; r < nkeys; r++)
+        f.rank[keys[r].node][keys[r].src] = (uint32_t)r;
+    free(keys);
+    if (o->json)
+        f.ro.json = 2; /* one object a line */
+    if (logpull_follow(s.dir, p.ports, p.nodes, p.n, &p.q, follow_rec, follow_beat, &f, &err) < 0)
+        die("%s", err);
+    follow_release(&f, 1);
+    pullset_report(o, &p, &down); /* only failures are left to tell: every node has stopped */
+    for (int i = 0; i < p.n; i++)
+        free(f.rank[i]);
+    free(f.rank);
+    free(f.wm);
+    free(f.told);
+    free(f.h);
+    pullset_free(&p);
+    store_close(&s);
+    return 1; /* following ends only when every node is gone */
 }
 
 /* ---- sessions ---- */
@@ -3790,7 +3983,7 @@ static int analyse_use(const opts_t *o, const char *cluster)
 
 /* ---- the shell ---- */
 
-static const char *analyse_words[] = {"pull",   "show",     "grep",     "around",  "count",   "export",   "list",
+static const char *analyse_words[] = {"pull",   "follow", "show",     "grep",     "around",  "count",   "export",   "list",
                                       "drop",   "use",      "sources",  "fetch",   "help",    "exit",     "by",
                                       "per",    "host",     "service",  "source",  "node",    "level",    "--since",
                                       "--until", "--level", "--grep",   "--source", "-o",     "json",     "-v",
@@ -3965,6 +4158,7 @@ static int analyse_shell(const opts_t *o, const char *cluster)
         }
         if (!strcmp(w.v[0], "help")) {
             printf("pull [NODES] [--source S,...] [--since T] [--until T] [--level L] [--grep RE]\n"
+                   "follow [NODES] [--source S,...] [--since T] [--level L] [--grep RE]   (^C stops)\n"
                    "show [NODES] [--source S] [--since T] [--until T] [--level L] [--grep RE] [-o json]\n"
                    "grep RE [NODES]       around TIME [SPAN] [NODES]       export [NODES]\n"
                    "count [NODES] [by host,service,source,node,level] [per 1m]\n"
@@ -4025,6 +4219,8 @@ static int cmd_analyse(const opts_t *o, const char *cluster)
         return analyse_fetch(o, cluster);
     if (!strcmp(sub, "pull"))
         return analyse_pull(o, cluster);
+    if (!strcmp(sub, "follow"))
+        return analyse_follow(o, cluster);
     if (!strcmp(sub, "show"))
         return analyse_show(o, cluster, 2, 0);
     if (!strcmp(sub, "export"))
@@ -4041,7 +4237,7 @@ static int cmd_analyse(const opts_t *o, const char *cluster)
         return analyse_drop(o, cluster);
     if (!strcmp(sub, "use"))
         return analyse_use(o, cluster);
-    die("unknown analyse command '%s': pull, show, grep, around, count, export, list, use, drop, sources, fetch "
+    die("unknown analyse command '%s': pull, follow, show, grep, around, count, export, list, use, drop, sources, fetch "
         "(or none, for the shell)",
         sub);
 }

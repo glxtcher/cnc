@@ -34,6 +34,7 @@
 
 #include <dirent.h>
 #include <glob.h>
+#include <poll.h>
 #include <regex.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -1188,6 +1189,141 @@ static void stream_logs(conn_t *lc, const logq_t *q)
     conn_close(lc);
 }
 
+/* the LOGEND of a source: what was there, or why not */
+static int send_end(conn_t *lc, int i, long n, logfmt_t fmt, const char *err, const char *target, int is_path)
+{
+    tlv_t t = {0};
+    char num[32];
+    logfile_t *files = NULL;
+    int nf = 0, rc;
+    char *e = NULL;
+    if (n >= 0 && is_path && (nf = logfiles_find(target, &files, &e)) < 0)
+        nf = 0;
+    free(e);
+    snprintf(num, sizeof num, "%ld", n < 0 ? 0 : n);
+    tlv_add_str(&t, 1, num);
+    tlv_add_str(&t, 2, logfmt_name(fmt));
+    if (err)
+        tlv_add_str(&t, 3, err);
+    for (int k = 0; k < nf; k++)
+        tlv_add_str(&t, 4, files[k].path + strlen(node_root()));
+    rc = conn_send(lc, MSG_LOGEND, (uint32_t)i, t.buf, t.len);
+    tlv_free(&t);
+    if (nf > 0)
+        logfiles_free(files, nf);
+    return rc;
+}
+
+static int64_t wall_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* held open by the agent, read by its following children: when the agent is gone, so are they */
+static int life_r = -1, life_w = -1;
+
+/* in the child, following: what is there, then what is written, until the controller hangs up
+ * or the agent that started it stops */
+static void follow_logs(conn_t *lc, const logq_t *q)
+{
+    pull_t *p = xcalloc((size_t)q->nsrc + 1, sizeof *p);
+    logtail_t **tails = xcalloc((size_t)q->nsrc + 1, sizeof *tails);
+    logquery_t *lq = xcalloc((size_t)q->nsrc + 1, sizeof *lq);
+    struct pollfd *pfd = xcalloc((size_t)q->nsrc + 2, sizeof *pfd);
+
+    for (int i = 0; i < q->nsrc; i++) {
+        const logsrc_t *s = &q->src[i];
+        char *target = s->journal ? xasprintf("journal:%s", s->journal) : xasprintf("%s%s", node_root(), s->path),
+             *err = NULL;
+        logfmt_t fmt = LF_AUTO;
+        long n = -1;
+        p[i].c = lc;
+        p[i].stream = (uint32_t)i;
+        if (s->path && (s->path[0] != '/' || strstr(s->path, "/../")))
+            err = xasprintf("%s: not a plain absolute path", s->path);
+        else if (s->redact && regcomp(&p[i].re, s->redact, REG_EXTENDED) != 0)
+            err = xasprintf("redact pattern %s does not compile", s->redact);
+        else {
+            p[i].has_re = s->redact != NULL;
+            lq[i].format = s->format;
+            lq[i].tz = s->tz;
+            lq[i].since = q->since;
+            lq[i].min_level = q->min_level;
+            lq[i].grep = q->grep;
+            tails[i] = logtail_open(target, &lq[i], pull_rec, &p[i], &fmt, &n, &err);
+            if (tails[i])
+                pull_flush(&p[i]);
+        }
+        if (p[i].failed || send_end(lc, i, n, fmt, err, target, s->path != NULL) < 0) {
+            free(target);
+            free(err);
+            goto out;
+        }
+        free(target);
+        free(err);
+    }
+    for (;;) {
+        int64_t t0 = wall_ms();
+        tlv_t t = {0};
+        char num[32];
+        int np = 0, rc;
+        for (int i = 0; i < q->nsrc; i++) {
+            char *err = NULL;
+            if (!tails[i])
+                continue;
+            logtail_read(tails[i], &err);
+            free(err);
+            if (pull_flush(&p[i]))
+                goto out;
+        }
+        /* every record written before t0 is out */
+        snprintf(num, sizeof num, "%lld", (long long)t0);
+        tlv_add_str(&t, 1, num);
+        rc = conn_send(lc, MSG_PING, 0, t.buf, t.len);
+        tlv_free(&t);
+        if (rc < 0)
+            goto out; /* the controller stopped following */
+        if (life_r >= 0) {
+            pfd[np].fd = life_r;
+            pfd[np].events = POLLIN;
+            pfd[np].revents = 0;
+            np++;
+        }
+        for (int i = 0; i < q->nsrc; i++)
+            if (tails[i] && logtail_fd(tails[i]) >= 0) {
+                pfd[np].fd = logtail_fd(tails[i]);
+                pfd[np].events = POLLIN;
+                pfd[np].revents = 0;
+                np++;
+            }
+        {
+            /* wait for a change, but no longer than the beat; and not past it either */
+            int64_t left = LOG_BEAT_MS - (wall_ms() - t0);
+            if (left > 0)
+                poll(pfd, (nfds_t)np, (int)left);
+            if (life_r >= 0 && pfd[0].revents) /* the agent stopped: nothing writes to the pipe */
+                goto out;
+            if (np && wall_ms() - t0 < 100) /* a busy file: at most ten rounds a second */
+                usleep(100000);
+        }
+    }
+out:
+    for (int i = 0; i < q->nsrc; i++) {
+        logtail_close(tails[i]);
+        if (p[i].has_re)
+            regfree(&p[i].re);
+        logblock_free(&p[i].b);
+        sb_free(&p[i].tmp);
+    }
+    free(p);
+    free(tails);
+    free(lq);
+    free(pfd);
+    conn_close(lc);
+}
+
 static void handle_logq(conn_t *c, controller_t *ctl, msg_t *m)
 {
     logq_t q;
@@ -1201,6 +1337,13 @@ static void handle_logq(conn_t *c, controller_t *ctl, msg_t *m)
 
     if (logq_decode(m->body, m->len, &q, &err) < 0)
         goto fail;
+    if (q.follow && life_r < 0) {
+        int fds[2];
+        if (pipe2(fds, O_CLOEXEC) == 0) {
+            life_r = fds[0];
+            life_w = fds[1];
+        }
+    }
     addr = with_port(ctl->addr, q.port);
     fd = dial(addr, &err);
     if (fd < 0) {
@@ -1229,8 +1372,13 @@ static void handle_logq(conn_t *c, controller_t *ctl, msg_t *m)
     if (pid == 0) {
         /* a grandchild, so that nothing waits for it; it does not keep the controller connection */
         close(c->fd);
+        if (life_w >= 0)
+            close(life_w); /* only the agent holds it */
         if (fork() == 0) {
-            stream_logs(&lc, &q);
+            if (q.follow)
+                follow_logs(&lc, &q);
+            else
+                stream_logs(&lc, &q);
             _exit(0);
         }
         _exit(0);

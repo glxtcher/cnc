@@ -7,7 +7,8 @@
  *   LOGQ      controller -> agent, on the agent's connection
  *             1 port (u32), 2 token (32 bytes), 3 source (repeated, nested:
  *             1 name, 2 path, 3 journal, 4 format, 5 tz, 6 redact, 7 service),
- *             4 since ms, 5 until ms (decimal), 6 lowest level (u32), 7 grep
+ *             4 since ms, 5 until ms (decimal), 6 lowest level (u32), 7 grep,
+ *             8 follow (u32 1: stay, and send what is written from now on)
  *   answer    VALUE: 1 the node's clock in ms (decimal), sent once the second
  *             connection is up; ERROR when the agent could not open it
  *
@@ -17,7 +18,11 @@
  *             deflated, 2 their length, 3 their number
  *   LOGEND    agent: stream = the source; 1 records sent (decimal), 2 format
  *             used, 3 error (absent if none), 4 files read (repeated, in the
- *             order the records' file numbers count)
+ *             order the records' file numbers count). When following, it
+ *             marks the end of what was there before, and the source goes on
+ *   PING      agent, when following, after each round of blocks (every
+ *             500 ms): 1 its clock in ms (decimal); every record written
+ *             before then has been sent
  *
  * Records in a block, before deflate, each:
  *   varint zigzag(ms - previous ms), u8 level, varint (seq - previous seq),
@@ -35,6 +40,7 @@
 #define LOGBLOCK_RAW (256u * 1024)  /* a block goes out once it holds this much */
 #define LOGBLOCK_MAX (8u << 20)     /* and is refused above this, decompressed */
 #define LOG_TOKEN 32
+#define LOG_BEAT_MS 500 /* a following agent sends what is new, and a PING, this often */
 
 typedef struct {
     sb_t raw;
@@ -59,6 +65,7 @@ typedef struct {
     int64_t since, until;
     int min_level;
     char *grep;
+    int follow;
 } logq_t;
 
 void logq_encode(const logq_t *q, tlv_t *t);

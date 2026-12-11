@@ -32,6 +32,8 @@ typedef struct pull {
     int n;
     const logquery_t *q;
     pull_rec_fn fn;
+    pull_beat_fn beat;
+    int follow;
     void *ctx;
     uint8_t priv[32];
     uint32_t port;
@@ -52,11 +54,14 @@ static int64_t now_ms(void)
 
 static void node_fail(pull_t *p, pullnode_t *nd, char *why) /* takes why; under the lock */
 {
+    int was = nd->done;
     if (!nd->err && !nd->done)
         nd->err = why;
     else
         free(why);
     nd->done = 1;
+    if (!was && p->beat)
+        p->beat(p->ctx, nd, -1);
     pthread_cond_broadcast(&p->cond);
 }
 
@@ -194,13 +199,26 @@ static void *conn_task(void *arg)
     crypto_wipe(nd->token, sizeof nd->token);
     pthread_mutex_unlock(&p->lock);
 
-    c.timeout_ms = LOGPULL_IDLE_MS;
-    while (ends < nd->nsrc) {
+    c.timeout_ms = LOGPULL_IDLE_MS; /* a following agent beats every 500 ms */
+    while (p->follow || ends < nd->nsrc) {
         int src;
         if (conn_recv(&c, &m) < 0) {
-            why = ends ? xasprintf("the connection broke after %d of %d sources", ends, nd->nsrc)
-                       : xstrdup("the connection broke (or sent nothing for 60s)");
+            why = p->follow ? xstrdup("its log stream stopped (the agent stopped, or the connection broke)")
+                  : ends    ? xasprintf("the connection broke after %d of %d sources", ends, nd->nsrc)
+                            : xstrdup("the connection broke (or sent nothing for 60s)");
             break;
+        }
+        if (m.type == MSG_PING && p->follow) {
+            char *v = tlv_get_str(m.body, m.len, 1, 0);
+            if (v) {
+                pthread_mutex_lock(&p->lock);
+                if (p->beat)
+                    p->beat(p->ctx, nd, strtoll(v, NULL, 10));
+                pthread_mutex_unlock(&p->lock);
+            }
+            free(v);
+            msg_free(&m);
+            continue;
         }
         src = (int)m.stream;
         if (src < 0 || src >= nd->nsrc || (m.type != MSG_LOGBLOCK && m.type != MSG_LOGEND)) {
@@ -222,14 +240,17 @@ static void *conn_task(void *arg)
             }
         } else {
             char *cnt = tlv_get_str(m.body, m.len, 1, 0), *f;
+            pthread_mutex_lock(&p->lock);
             nd->count[src] = cnt ? strtol(cnt, NULL, 10) : 0;
             free(cnt);
             free(nd->fmt[src]);
             nd->fmt[src] = tlv_get_str(m.body, m.len, 2, 0);
             free(nd->serr[src]);
             nd->serr[src] = tlv_get_str(m.body, m.len, 3, 0);
+            strv_free(&nd->files[src]);
             for (int k = 0; (f = tlv_get_str(m.body, m.len, 4, k)); k++)
                 strv_push(&nd->files[src], f);
+            pthread_mutex_unlock(&p->lock);
             ends++;
         }
         msg_free(&m);
@@ -238,8 +259,11 @@ static void *conn_task(void *arg)
     pthread_mutex_lock(&p->lock);
     if (why)
         node_fail(p, nd, why);
-    else
+    else if (!nd->done) {
         nd->done = 1;
+        if (p->beat)
+            p->beat(p->ctx, nd, -1);
+    }
     pthread_cond_broadcast(&p->cond);
     pthread_mutex_unlock(&p->lock);
 out:
@@ -305,6 +329,7 @@ static void *ask_task(void *arg)
     q.until = p->q->until;
     q.min_level = p->q->min_level;
     q.grep = (char *)p->q->grep;
+    q.follow = p->follow;
     logq_encode(&q, &t);
     crypto_wipe(q.token, sizeof q.token);
 
@@ -335,8 +360,8 @@ static void *ask_task(void *arg)
     return NULL;
 }
 
-int logpull(const char *store, const char *ports, pullnode_t *nodes, int n, const logquery_t *q, pull_rec_fn fn,
-            void *ctx, char **err)
+static int pull_run(const char *store, const char *ports, pullnode_t *nodes, int n, const logquery_t *q,
+                    pull_rec_fn fn, pull_beat_fn beat, int follow, void *ctx, char **err)
 {
     pull_t p;
     uint8_t pub[32];
@@ -350,6 +375,8 @@ int logpull(const char *store, const char *ports, pullnode_t *nodes, int n, cons
     p.n = n;
     p.q = q;
     p.fn = fn;
+    p.beat = beat;
+    p.follow = follow;
     p.ctx = ctx;
     pthread_mutex_init(&p.lock, NULL);
     pthread_cond_init(&p.cond, NULL);
@@ -440,6 +467,18 @@ fail:
     free(ac);
     free(started);
     return -1;
+}
+
+int logpull(const char *store, const char *ports, pullnode_t *nodes, int n, const logquery_t *q, pull_rec_fn fn,
+            void *ctx, char **err)
+{
+    return pull_run(store, ports, nodes, n, q, fn, NULL, 0, ctx, err);
+}
+
+int logpull_follow(const char *store, const char *ports, pullnode_t *nodes, int n, const logquery_t *q,
+                   pull_rec_fn fn, pull_beat_fn beat, void *ctx, char **err)
+{
+    return pull_run(store, ports, nodes, n, q, fn, beat, 1, ctx, err);
 }
 
 void pullnode_free(pullnode_t *nd)

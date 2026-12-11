@@ -362,6 +362,18 @@ Records print in local time with their host and service: `[2026-12-11 04:14:07.2
 - **Pulling again.** A pull replaces what the session holds for each node and source it pulls. A node or source that fails keeps what the session had of it.
 - **Size and age.** A session is capped at `analyse.max` (default `2G`); past it the oldest blocks are dropped. Sessions not used for 7 days are removed.
 
+### Following
+
+```sh
+cnc analyse follow app                          # what is written from now on, every source, merged
+cnc analyse follow db --source mysql --level warn
+cnc analyse follow lb --since 10m -o json       # what came before too; one JSON object a line
+```
+
+- **On the node.** The agent reads the source as a pull does, then keeps the newest file open at its end and is woken by inotify. A file renamed away (logrotate) is read to its end, then the new one from its start; a file cut shorter while open (`copytruncate`) is read again from its start; for a pattern, the newest file is followed; a journal source follows the journal. A record at the end waits until its file has been quiet for a second, as the lines after it may still belong to it.
+- **Heartbeats.** Every 500 ms the agent sends what is new and its clock: everything written before then has been sent. A node that sends nothing for 60 s is given up, and an agent that stops ends its streams.
+- **Order.** A record is printed once every node still followed has reported at least 2 s past it, so a slower node's lines land in their place and the output never stalls. A node that goes away is named on stderr and the others go on. `^C` stops.
+
 ## Output
 
 `cnc log` prints one line per change, newest first, in local time, and always

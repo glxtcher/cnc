@@ -50,6 +50,13 @@ typedef int (*pull_rec_fn)(void *ctx, pullnode_t *n, int src, const logrec_t *r)
  * each source has its own */
 int logpull(const char *store, const char *ports, pullnode_t *nodes, int n, const logquery_t *q, pull_rec_fn fn,
             void *ctx, char **err);
+/* following (q->until is not used): agents send what is written until this
+ * process ends; beat is called with a node's clock at each of its PINGs (every
+ * record written before it has come), and with -1 when a node stops for good
+ * (err says why). Returns once every node has stopped. */
+typedef void (*pull_beat_fn)(void *ctx, pullnode_t *n, int64_t ms);
+int logpull_follow(const char *store, const char *ports, pullnode_t *nodes, int n, const logquery_t *q,
+                   pull_rec_fn fn, pull_beat_fn beat, void *ctx, char **err);
 void pullnode_free(pullnode_t *n);
 
 #endif
