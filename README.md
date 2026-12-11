@@ -142,7 +142,7 @@ and `cnc get --origin` says `fact app[3]`. When facts change (more memory, a
 new NIC), the change goes into the log.
 
 ```sh
-cnc agents              # per node: key, online now, last contact and from where, facts
+cnc agents              # per node: key, status, last contact and from where, facts
 cnc log app[3]          # enrollment, revocation and fact changes are records too
 ```
 
@@ -494,7 +494,7 @@ objects, without colors. Times are UTC as stored, nodes are full addresses:
 | `versions` | file version   | `node`, `host`, `path`, `version`, `sha256` (null when removed), `record`, `time` |
 | `drift`    | file cnc wrote | `node`, `host`, `path`, `version`, `state` (`ok`, `changed`, `missing`, or `unknown` with `error`) |
 | `logs`     | event          | `time`, `who`, `status` (`ok` or `failed`), `event` |
-| `agents`   | node           | `node`, `host`, `key` (whole), `online` (null while `cnc serve` is not running), `last_contact` (Unix time), `from`, `facts` |
+| `agents`   | node           | `node`, `host`, `key` (whole), `status` (`none`, `maint`, `applying`, `silent`, `up`, `down`, or `unknown` while `cnc serve` is not running), `last_contact` (Unix time), `from`, `facts` |
 | `mon`      | check          | `node`, `host`, `check`, `state` (`ok`, `warn`, `crit`), `since` and `checked` (epoch ms), `value` |
 | `alerts`   | queued post or logged one | `status` (`queued`, `posted`, `failed`, `gave-up`), `notify`; queued: `site`, `created`, `attempts`, `next` (epoch ms), `error`, `alerts` (texts); logged: `time`, `detail` |
 
