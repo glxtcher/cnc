@@ -34,6 +34,20 @@ typedef struct {
 int apply_nodes(cluster_t *c, const int *idx, int n, const apply_opts_t *o, apply_result_t *r);
 void apply_result_free(apply_result_t *r);
 
+/* versions of the config files cnc wrote on a node: MAJOR.MINOR.PATCH, bumped
+ * by each apply that changes the file. MAJOR: a setting removed, or a restart
+ * needed; MINOR: a setting added; PATCH: a value changed. Kept in
+ * $CNC_HOME/<cluster>/nodes/<group>.<index>.versions, one line per version
+ * (path, version, sha256 or "-" when removed, record, time); each content in
+ * $CNC_HOME/<cluster>/blobs/<sha256>. */
+typedef struct {
+    char *path, *version, *sha, *time;
+    int record;
+} fver_t;
+int versions_load(const char *store_dir, const node_t *nd, fver_t **out); /* oldest first */
+void versions_free(fver_t *v, int n);
+char *blob_path(const char *store_dir, const char *sha);
+
 /* number of settings that differ between applied and desired, -1 on error */
 int node_pending(cluster_t *c, const node_t *nd, const char *store_dir, int *applied_record);
 

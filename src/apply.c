@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* applications that confctl edits in a file of their own under /etc */
@@ -910,10 +911,260 @@ static void print_diff_lines(const kvlist_t *have, const kvlist_t *want, const c
     }
 }
 
+/* ---- config file versions ---- */
+
+typedef struct {
+    strv_t path, hash;
+} fsnap_t;
+
+static void fsnap_walk(const char *dir, const char *rel, fsnap_t *s)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    if (!d)
+        return;
+    while ((e = readdir(d))) {
+        char *full, *r;
+        struct stat st;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+            continue;
+        full = xasprintf("%s/%s", dir, e->d_name);
+        r = xasprintf("%s/%s", rel, e->d_name);
+        if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+            fsnap_walk(full, r, s);
+            free(r);
+        } else if (S_ISREG(st.st_mode)) {
+            size_t len;
+            char *data = read_file(full, &len), hex[65];
+            if (data) {
+                sha256_hex(data, len, hex);
+                strv_push(&s->path, r);
+                strv_push(&s->hash, xstrdup(hex));
+                free(data);
+            } else {
+                free(r);
+            }
+        } else {
+            free(r);
+        }
+        free(full);
+    }
+    closedir(d);
+}
+
+/* every file under ROOT/etc, with its hash */
+static void fsnap(const char *root, fsnap_t *s)
+{
+    char *etc = xasprintf("%s/etc", root);
+    memset(s, 0, sizeof *s);
+    fsnap_walk(etc, "/etc", s);
+    free(etc);
+}
+
+static void fsnap_free(fsnap_t *s)
+{
+    strv_free(&s->path);
+    strv_free(&s->hash);
+}
+
+static const char *fsnap_get(const fsnap_t *s, const char *path)
+{
+    int i = strv_find(&s->path, path);
+    return i < 0 ? NULL : s->hash.v[i];
+}
+
+/* files that changed, each with the biggest change class seen: 0 patch, 1 minor, 2 major */
+typedef struct {
+    strv_t path;
+    int *cls;
+} fchg_t;
+
+static void fchg_add(fchg_t *c, const char *path, int cls)
+{
+    int i = strv_find(&c->path, path);
+    if (i < 0) {
+        strv_push(&c->path, xstrdup(path));
+        c->cls = xrealloc(c->cls, sizeof(int) * (size_t)c->path.n);
+        c->cls[c->path.n - 1] = cls;
+    } else if (cls > c->cls[i]) {
+        c->cls[i] = cls;
+    }
+}
+
+static void fchg_diff(fchg_t *c, const fsnap_t *before, const fsnap_t *after, int cls)
+{
+    for (int i = 0; i < after->path.n; i++) {
+        const char *h = fsnap_get(before, after->path.v[i]);
+        if (!h || strcmp(h, after->hash.v[i]))
+            fchg_add(c, after->path.v[i], cls);
+    }
+    for (int i = 0; i < before->path.n; i++)
+        if (!fsnap_get(after, before->path.v[i]))
+            fchg_add(c, before->path.v[i], 2); /* removed */
+}
+
+/* what kind of change a layer is: a setting removed is major, one added minor, a value changed patch */
+static int layer_class(const kvlist_t *have, const kvlist_t *want, const char *layer)
+{
+    int cls = 0;
+    size_t ll = strlen(layer);
+    for (int i = 0; i < have->n; i++)
+        if (!strncmp(have->v[i].path, layer, ll) && strchr(".[", have->v[i].path[ll]) && have->v[i].path[ll] &&
+            !kv_get(want, have->v[i].path))
+            return 2;
+    for (int i = 0; i < want->n; i++)
+        if (!strncmp(want->v[i].path, layer, ll) && strchr(".[", want->v[i].path[ll]) && want->v[i].path[ll] &&
+            !kv_get(have, want->v[i].path))
+            cls = 1;
+    return cls;
+}
+
+/* restarts confctl asked for so far (a reload is not one) */
+static int count_restarts(const char *actions_file)
+{
+    char *a = actions_file ? read_file(actions_file, NULL) : NULL, *save = NULL;
+    int n = 0;
+    if (!a)
+        return 0;
+    for (char *l = strtok_r(a, "\n", &save); l; l = strtok_r(NULL, "\n", &save))
+        if (!strncmp(l, "restart ", 8))
+            n++;
+    free(a);
+    return n;
+}
+
+static char *versions_path(const char *store_dir, const node_t *nd)
+{
+    return xasprintf("%s/nodes/%s.%d.versions", store_dir, nd->group, nd->index);
+}
+
+char *blob_path(const char *store_dir, const char *sha)
+{
+    return xasprintf("%s/blobs/%s", store_dir, sha);
+}
+
+int versions_load(const char *store_dir, const node_t *nd, fver_t **out)
+{
+    char *p = versions_path(store_dir, nd), *data = read_file(p, NULL), *save = NULL;
+    int n = 0;
+    *out = NULL;
+    free(p);
+    if (!data)
+        return 0;
+    for (char *l = strtok_r(data, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
+        char *f[5], *q = l;
+        int k = 0;
+        while (k < 5) {
+            f[k++] = q;
+            if (!(q = strchr(q, '\t')))
+                break;
+            *q++ = 0;
+        }
+        if (k < 5)
+            continue;
+        *out = xrealloc(*out, sizeof(fver_t) * (size_t)(n + 1));
+        (*out)[n].path = xstrdup(f[0]);
+        (*out)[n].version = xstrdup(f[1]);
+        (*out)[n].sha = xstrdup(f[2]);
+        (*out)[n].record = atoi(f[3]);
+        (*out)[n].time = xstrdup(f[4]);
+        n++;
+    }
+    free(data);
+    return n;
+}
+
+void versions_free(fver_t *v, int n)
+{
+    for (int i = 0; i < n; i++) {
+        free(v[i].path);
+        free(v[i].version);
+        free(v[i].sha);
+        free(v[i].time);
+    }
+    free(v);
+}
+
+/* the new versions of the changed files, written down; their contents kept by hash */
+static void versions_record(const char *store_dir, const node_t *nd, const char *root, const fchg_t *ch, int record,
+                            sb_t *detail)
+{
+    fver_t *v = NULL;
+    int n = versions_load(store_dir, nd, &v);
+    char *vp = versions_path(store_dir, nd), *bd = xasprintf("%s/blobs", store_dir), when[32];
+    time_t now = time(NULL);
+    struct tm tm;
+    sb_t add = {0};
+
+    gmtime_r(&now, &tm);
+    strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", &tm);
+    mkdir(bd, 0700);
+    for (int i = 0; i < ch->path.n; i++) {
+        const char *path = ch->path.v[i], *last = NULL, *lastsha = NULL;
+        char *full = xasprintf("%s%s", root, path), *data, hex[65] = "-", ver[64];
+        size_t len;
+        int a = 0, b = 0, c = 0;
+        for (int k = 0; k < n; k++)
+            if (!strcmp(v[k].path, path)) {
+                last = v[k].version;
+                lastsha = v[k].sha;
+            }
+        data = read_file(full, &len);
+        if (data) {
+            char *bp;
+            sha256_hex(data, len, hex);
+            bp = blob_path(store_dir, hex);
+            if (access(bp, F_OK) < 0)
+                write_file_atomic(bp, data, len, 0600);
+            free(bp);
+            free(data);
+        }
+        if (lastsha && !strcmp(lastsha, hex)) {
+            free(full);
+            continue; /* the same content again: no new version */
+        }
+        if (!data && !last) {
+            free(full);
+            continue; /* removed before cnc ever versioned it */
+        }
+        if (!last || sscanf(last, "%d.%d.%d", &a, &b, &c) != 3)
+            snprintf(ver, sizeof ver, "1.0.0");
+        else if (ch->cls[i] == 2 || !strcmp(lastsha, "-"))
+            snprintf(ver, sizeof ver, "%d.0.0", a + 1);
+        else if (ch->cls[i] == 1)
+            snprintf(ver, sizeof ver, "%d.%d.0", a, b + 1);
+        else
+            snprintf(ver, sizeof ver, "%d.%d.%d", a, b, c + 1);
+        sb_addf(&add, "%s\t%s\t%s\t%d\t%s\n", path, ver, hex, record, when);
+        printf("      %s %s%s%s -> %s%s%s%s\n", path, col(C_OLD), last ? last : "(new)", col(C_RESET), col(C_NEW), ver,
+               col(C_RESET), data ? "" : " (removed)");
+        sb_addf(detail, "%s%s %s", detail->len ? ", " : "", path, ver);
+        free(full);
+    }
+    if (add.len) {
+        char *nd_dir = xasprintf("%s/nodes", store_dir);
+        int fd;
+        mkdir(nd_dir, 0755);
+        free(nd_dir);
+        fd = open(vp, O_WRONLY | O_CREAT | O_APPEND, 0640);
+        if (fd < 0 || write(fd, add.s, add.len) < 0)
+            printf("      cannot write %s: %s\n", vp, strerror(errno));
+        if (fd >= 0)
+            close(fd);
+    }
+    sb_free(&add);
+    versions_free(v, n);
+    free(vp);
+    free(bd);
+}
+
 static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, apply_result_t *r)
 {
     kvlist_t want = {0}, have = {0};
     strv_t layers = {0}, skipped = {0}, failed = {0}, held = {0};
+    fchg_t fchg = {0};
+    sb_t vdetail = {0};
+    int pushed = 1;
     char *err = NULL, *root = sim_root(o->store_dir, nd);
     int record, changed = 0;
     remote_t rm = {0};
@@ -1000,8 +1251,16 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
     }
     for (int li = 0; li < layers.n; li++) {
         const char *layer = layers.v[li];
+        fsnap_t before = {0};
+        int restarts0 = 0;
         printf("    %s\n", layer);
         print_diff_lines(&have, &want, layer);
+        if (o->write) {
+            fsnap(root, &before);
+            restarts0 = count_restarts(rm.actions_file);
+        }
+        /* a "continue" below ends the layer: its files are compared after */
+        do {
         if (rm.on && !rm.reached && o->write) {
             strv_push(&failed, xstrdup(layer)); /* stays pending; said once below */
             continue;
@@ -1181,6 +1440,17 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
             printf("      %s has no module yet; not applied\n", layer);
             strv_push(&skipped, xstrdup(layer));
         }
+        } while (0);
+        if (o->write) {
+            fsnap_t after;
+            int cls = layer_class(&have, &want, layer);
+            if (count_restarts(rm.actions_file) > restarts0)
+                cls = 2;
+            fsnap(root, &after);
+            fchg_diff(&fchg, &before, &after, cls);
+            fsnap_free(&after);
+            fsnap_free(&before);
+        }
     }
 
     /* a node with an agent: what changed in the staging root goes to it now */
@@ -1202,6 +1472,7 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
             ok = remote_push(o->store_dir, nd, root, o->record, &rm) == 0;
         }
         if (!ok) {
+            pushed = 0;
             printf("      not applied: %s\n", rm.err ? rm.err : "the agent is out of reach");
             for (int li = 0; li < layers.n; li++)
                 if (strv_find(&failed, layers.v[li]) < 0 && strv_find(&skipped, layers.v[li]) < 0)
@@ -1209,6 +1480,11 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
             changed = 0;
         }
     }
+    /* the files that changed get their new versions, once they are on the node */
+    if (o->write && pushed && fchg.path.n)
+        versions_record(o->store_dir, nd, root, &fchg, o->record, &vdetail);
+    strv_free(&fchg.path);
+    free(fchg.cls);
     if (rm.on)
         rmtree(root);
     remote_free(&rm);
@@ -1264,6 +1540,9 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
             sb_addf(&d, "%slayers: %s", d.len ? "; " : "", j);
             free(j);
         }
+        if (vdetail.len)
+            sb_addf(&d, "; versions: %s", vdetail.s);
+        sb_free(&vdetail);
         detail = sb_take(&d);
         r->res = xrealloc(r->res, sizeof(op_t) * (size_t)(r->nres + 1));
         r->res[r->nres++] = op_make("res", 3, nn, status, detail);

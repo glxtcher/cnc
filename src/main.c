@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -44,6 +45,9 @@ static const char *usage_text =
     "  maint NODES [--timeout T]          take nodes out of service: drained on every load balancer\n"
     "                                     front they are behind, then cnc.state = maint\n"
     "  ready NODES [--timeout T]          back into service, waiting for the health check (T: 120s)\n"
+    "  versions [NODES] [-v]              the version of each config file cnc wrote (-v: all of\n"
+    "                                     them): MAJOR removed or restart, MINOR added, PATCH value\n"
+    "  diff NODE FILE V1 [V2]             what changed in a config file between two versions\n"
     "  log [ADDR]                         the change log, newest first, one line per change:\n"
     "                                     [time] [user] #record kind: change  # message\n"
     "  show ID                            one record as stored\n"
@@ -2311,6 +2315,107 @@ static int cmd_logs(const opts_t *o, const char *cluster)
     return 0;
 }
 
+/* ---- config file versions ---- */
+
+static int cmd_versions(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    int *idx = NULL, n;
+    char when[32];
+
+    store_open(&s, cluster, 0);
+    n = pick_nodes(&s, o, &idx);
+    for (int i = 0; i < n; i++) {
+        node_t *nd = &s.c.nodes[idx[i]];
+        fver_t *v;
+        int nv = versions_load(s.dir, nd, &v);
+        strv_t seen = {0};
+        if (!nv)
+            continue;
+        printf("%s%s.%s[%d]%s %s\n", col(C_ADDR), s.c.name, nd->group, nd->index, col(C_RESET), nd->host);
+        /* the current version of each file; with -v every version */
+        for (int k = nv - 1; k >= 0; k--) {
+            int first = strv_find(&seen, v[k].path) < 0;
+            if (!first && !o->verbose)
+                continue;
+            if (first)
+                strv_push(&seen, xstrdup(v[k].path));
+        }
+        for (int f = 0; f < seen.n; f++)
+            for (int k = nv - 1; k >= 0; k--) {
+                if (strcmp(v[k].path, seen.v[f]))
+                    continue;
+                printf("  %-40s %s%-8s%s #%-5d %s%s%s%s\n", v[k].path, col(C_NEW), v[k].version, col(C_RESET),
+                       v[k].record, col(C_DIM), local_time(v[k].time, when), col(C_RESET),
+                       strcmp(v[k].sha, "-") ? "" : "  removed");
+                if (!o->verbose)
+                    break;
+            }
+        strv_free(&seen);
+        versions_free(v, nv);
+    }
+    free(idx);
+    store_close(&s);
+    return 0;
+}
+
+static int cmd_diff(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    node_t *nd;
+    fver_t *v;
+    int nv, a = -1, b = -1, rc = 0;
+    char *pa, *pb, *cmd;
+    FILE *p;
+    char *line = NULL;
+    size_t cap = 0;
+
+    if (o->args.n < 4)
+        die("usage: cnc diff NODE FILE VERSION [VERSION]   (the second defaults to the current one)");
+    store_open(&s, cluster, 0);
+    nd = one_node(&s, o->args.v[1]);
+    nv = versions_load(s.dir, nd, &v);
+    for (int k = 0; k < nv; k++) {
+        if (strcmp(v[k].path, o->args.v[2]))
+            continue;
+        if (!strcmp(v[k].version, o->args.v[3]))
+            a = k;
+        if (o->args.n >= 5 ? !strcmp(v[k].version, o->args.v[4]) : 1)
+            b = k;
+    }
+    if (a < 0)
+        die("%s on %s[%d] has no version %s (cnc versions %s[%d] -v)", o->args.v[2], nd->group, nd->index,
+            o->args.v[3], nd->group, nd->index);
+    if (b < 0)
+        die("%s on %s[%d] has no version %s", o->args.v[2], nd->group, nd->index, o->args.v[4]);
+    pa = strcmp(v[a].sha, "-") ? blob_path(s.dir, v[a].sha) : xstrdup("/dev/null");
+    pb = strcmp(v[b].sha, "-") ? blob_path(s.dir, v[b].sha) : xstrdup("/dev/null");
+    cmd = xasprintf("diff -u --label '%s %s' --label '%s %s' '%s' '%s'", v[a].path, v[a].version, v[b].path,
+                    v[b].version, pa, pb);
+    fflush(stdout);
+    p = popen(cmd, "r");
+    if (!p)
+        die("cannot run diff: %s", strerror(errno));
+    while (getline(&line, &cap, p) > 0) {
+        int c = !strncmp(line, "+++", 3) || !strncmp(line, "---", 3) ? C_BOLD
+                : line[0] == '+'                                     ? C_NEW
+                : line[0] == '-'                                     ? C_OLD
+                : !strncmp(line, "@@", 2)                            ? C_USER
+                                                                     : -1;
+        line[strcspn(line, "\n")] = 0;
+        printf("%s%s%s\n", col(c), line, c >= 0 ? col(C_RESET) : "");
+    }
+    rc = pclose(p);
+    rc = WIFEXITED(rc) && WEXITSTATUS(rc) <= 1 ? 0 : 1;
+    free(line);
+    free(cmd);
+    free(pa);
+    free(pb);
+    versions_free(v, nv);
+    store_close(&s);
+    return rc;
+}
+
 static int cmd_agents(const opts_t *o, const char *cluster)
 {
     store_t s;
@@ -2513,14 +2618,14 @@ static const char *bash_completion =
     "            -*) ;; *) cmd=${COMP_WORDS[i]}; break ;; esac\n"
     "    done\n"
     "    if [[ -z $cmd ]]; then\n"
-    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind log logs show undo fsck complete enroll revoke agents serve' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind versions diff log logs show undo fsck complete enroll revoke agents serve' -- \"$cur\"))\n"
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
     "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen --timeout --rolling --canary --pause --no-drain --with --color=always --color=never --failed --since --follow' -- \"$cur\"))\n"
     "        return ;; esac\n"
     "    case $cmd in\n"
-    "        set|rm|get|list|log|plan|apply|status|maint|ready|replace|bind|revoke|agents)\n"
+    "        set|rm|get|list|log|plan|apply|status|maint|ready|replace|bind|versions|diff|revoke|agents)\n"
     "            local IFS=$'\\n'\n"
     "            COMPREPLY=($(timeout 0.2 cnc complete \"$cur\" 2>/dev/null))\n"
     "            [[ ${#COMPREPLY[@]} -eq 1 && ${COMPREPLY[0]} == *[.[] ]] && compopt -o nospace ;;\n"
@@ -2617,6 +2722,10 @@ int main(int argc, char **argv)
             rc = cmd_replace(&o, cluster);
         else if (!strcmp(cmd, "bind"))
             rc = cmd_bind(&o, cluster);
+        else if (!strcmp(cmd, "versions"))
+            rc = cmd_versions(&o, cluster);
+        else if (!strcmp(cmd, "diff"))
+            rc = cmd_diff(&o, cluster);
         else if (!strcmp(cmd, "logs"))
             rc = cmd_logs(&o, cluster);
         else if (!strcmp(cmd, "enroll"))
