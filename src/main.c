@@ -7,6 +7,7 @@
 #include "resolve.h"
 #include "serve.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -58,6 +59,9 @@ static const char *usage_text =
     "                                     'cncd enroll' line that binds its agent to it\n"
     "  revoke NODE                        forget the node's agent key; it must enroll again\n"
     "  agents [NODES]                     enrolled keys, online now, last contact, number of facts\n"
+    "  logs [NODE|PEER] [--failed] [--since T] [-f]\n"
+    "                                     what cnc serve saw: connections, enrollments, facts,\n"
+    "                                     failed handshakes (kept apart from the change log)\n"
     "  serve [--listen ADDR]              serve agents (default :7531, or the port of the\n"
     "                                     cluster setting cnc.controller)\n"
     "  --bash-completion                  print the bash completion script\n"
@@ -82,6 +86,9 @@ typedef struct {
     const char *timeout;
     const char *with;  /* --with HOST */
     const char *color; /* --color[=WHEN] */
+    const char *since; /* --since T */
+    int failed;        /* --failed */
+    int follow;        /* -f */
     int rolling;    /* --rolling N */
     int canary;     /* --canary N */
     const char *pause;
@@ -128,6 +135,12 @@ static void parse_opts(int argc, char **argv, opts_t *o)
             o->no_drain = 1;
         else if (!strcmp(a, "--with") && i + 1 < argc)
             o->with = argv[++i];
+        else if (!strcmp(a, "--since") && i + 1 < argc)
+            o->since = argv[++i];
+        else if (!strcmp(a, "--failed"))
+            o->failed = 1;
+        else if (!strcmp(a, "-f") || !strcmp(a, "--follow"))
+            o->follow = 1;
         else if (!strncmp(a, "--color=", 8))
             o->color = a + 8;
         else if (!strcmp(a, "--color"))
@@ -2126,6 +2139,178 @@ out:
     return rc;
 }
 
+/* ---- the event log: what cnc serve saw ---- */
+
+typedef struct {
+    const char *filter; /* node G[I], peer address, or NULL */
+    int failed;
+    time_t since;
+    strv_t peers;       /* failed: addresses, without the port */
+    int *counts;
+} logs_t;
+
+static int logs_line(logs_t *l, char *line, int print)
+{
+    char *f[4], *p = line, when[32];
+    int n = 0;
+    while (n < 4) {
+        f[n++] = p;
+        p = n < 4 ? strchr(p, '\t') : NULL;
+        if (!p)
+            break;
+        *p++ = 0;
+    }
+    if (n < 4)
+        return 0;
+    f[3][strcspn(f[3], "\n")] = 0;
+    if (l->failed && strcmp(f[2], "fail"))
+        return 0;
+    if (l->filter) {
+        /* by who it was (peer or node), or a node named in what happened */
+        size_t fl = strlen(l->filter);
+        const char *m = strstr(f[3], l->filter);
+        int who = !strncmp(f[1], l->filter, fl) && (!f[1][fl] || strchr(":[.", f[1][fl]));
+        int what = m && (m == f[3] || !isalnum((unsigned char)m[-1])) && !isalnum((unsigned char)m[fl]) &&
+                   m[fl] != '[';
+        if (!who && !what)
+            return 0;
+    }
+    if (l->since) {
+        struct tm tm;
+        memset(&tm, 0, sizeof tm);
+        if (sscanf(f[0], "%d-%d-%dT%d:%d:%dZ", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min,
+                   &tm.tm_sec) == 6) {
+            tm.tm_year -= 1900;
+            tm.tm_mon -= 1;
+            if (timegm(&tm) < l->since)
+                return 0;
+        }
+    }
+    if (print) {
+        int bad = !strcmp(f[2], "fail");
+        printf("%s[%s]%s %s[%s]%s %s%s%s\n", col(C_DIM), local_time(f[0], when), col(C_RESET), col(C_USER), f[1],
+               col(C_RESET), bad ? col(C_FAIL) : "", f[3], bad ? col(C_RESET) : "");
+    }
+    if (!strcmp(f[2], "fail")) {
+        char *addr = xstrndup(f[1], strcspn(f[1], strchr(f[1], '[') ? "" : ":"));
+        int k = strv_find(&l->peers, addr);
+        if (k < 0) {
+            strv_push(&l->peers, addr);
+            l->counts = xrealloc(l->counts, sizeof(int) * (size_t)l->peers.n);
+            l->counts[l->peers.n - 1] = 1;
+        } else {
+            free(addr);
+            l->counts[k]++;
+        }
+    }
+    return 1;
+}
+
+static void logs_file(logs_t *l, const char *path)
+{
+    FILE *f = fopen(path, "r");
+    char *line = NULL;
+    size_t cap = 0;
+    if (!f)
+        return;
+    while (getline(&line, &cap, f) > 0)
+        logs_line(l, line, 1);
+    free(line);
+    fclose(f);
+}
+
+static int cmd_logs(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    logs_t l;
+    char *path, *old;
+
+    memset(&l, 0, sizeof l);
+    store_open(&s, cluster, 0);
+    if (o->args.n >= 2) {
+        /* a node by any of its names gives G[I]; anything else is a peer address */
+        addr_t a;
+        int *idx = NULL, n;
+        char *err = NULL;
+        l.filter = o->args.v[1];
+        for (int i = 0; i < s.c.nnodes; i++)
+            if (!strcmp(s.c.nodes[i].host, o->args.v[1]))
+                l.filter = xasprintf("%s[%d]", s.c.nodes[i].group, s.c.nodes[i].index);
+        if (l.filter == o->args.v[1] && addr_parse(&s.c, o->args.v[1], &a, &err) == 0) {
+            if (!*a.path && (n = addr_nodes(&s.c, &a, &idx, &err)) == 1) {
+                node_t *nd = &s.c.nodes[idx[0]];
+                l.filter = xasprintf("%s[%d]", nd->group, nd->index);
+            }
+            addr_free(&a);
+            free(idx);
+        }
+        free(err);
+    }
+    l.failed = o->failed;
+    if (o->since) {
+        int secs = parse_secs(o->since);
+        if (secs < 0)
+            die("--since %s: seconds, or a number with s, m or h", o->since);
+        l.since = time(NULL) - secs;
+    }
+    path = xasprintf("%s/events", s.dir);
+    old = xasprintf("%s.1", path);
+    logs_file(&l, old);
+    logs_file(&l, path);
+    if (o->follow) {
+        /* what comes after, across a move to events.1 */
+        struct stat st;
+        FILE *f = fopen(path, "r");
+        ino_t ino = 0;
+        char *line = NULL;
+        size_t cap = 0;
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            fstat(fileno(f), &st);
+            ino = st.st_ino;
+        }
+        fflush(stdout);
+        for (;;) {
+            if (f) {
+                clearerr(f);
+                while (getline(&line, &cap, f) > 0)
+                    logs_line(&l, line, 1);
+                fflush(stdout);
+            }
+            usleep(300 * 1000);
+            if (stat(path, &st) == 0 && (!f || st.st_ino != ino)) {
+                if (f) {
+                    clearerr(f);
+                    while (getline(&line, &cap, f) > 0)
+                        logs_line(&l, line, 1);
+                    fclose(f);
+                }
+                f = fopen(path, "r");
+                ino = st.st_ino;
+            }
+        }
+    }
+    if (l.failed && l.peers.n) {
+        printf("\nfailed, by peer:\n");
+        for (int pass = 0; pass < l.peers.n; pass++) {
+            int best = -1;
+            for (int k = 0; k < l.peers.n; k++)
+                if (l.counts[k] >= 0 && (best < 0 || l.counts[k] > l.counts[best]))
+                    best = k;
+            printf("  %-40s %d\n", l.peers.v[best], l.counts[best]);
+            l.counts[best] = -1;
+        }
+    }
+    if (l.filter && l.filter != o->args.v[1])
+        free((char *)l.filter);
+    strv_free(&l.peers);
+    free(l.counts);
+    free(path);
+    free(old);
+    store_close(&s);
+    return 0;
+}
+
 static int cmd_agents(const opts_t *o, const char *cluster)
 {
     store_t s;
@@ -2324,15 +2509,15 @@ static const char *bash_completion =
     "_cnc() {\n"
     "    local cur=${COMP_WORDS[COMP_CWORD]} cmd=\"\" i\n"
     "    for ((i = 1; i < COMP_CWORD; i++)); do\n"
-    "        case ${COMP_WORDS[i]} in -c|-m|--cluster|--message|--domain|--role|--roles|--listen|--timeout|--rolling|--canary|--pause|--with) ((i++)) ;;\n"
+    "        case ${COMP_WORDS[i]} in -c|-m|--cluster|--message|--domain|--role|--roles|--listen|--timeout|--rolling|--canary|--pause|--with|--since) ((i++)) ;;\n"
     "            -*) ;; *) cmd=${COMP_WORDS[i]}; break ;; esac\n"
     "    done\n"
     "    if [[ -z $cmd ]]; then\n"
-    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind log show undo fsck complete enroll revoke agents serve' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind log logs show undo fsck complete enroll revoke agents serve' -- \"$cur\"))\n"
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
-    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen --timeout --rolling --canary --pause --no-drain --with --color=always --color=never' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen --timeout --rolling --canary --pause --no-drain --with --color=always --color=never --failed --since --follow' -- \"$cur\"))\n"
     "        return ;; esac\n"
     "    case $cmd in\n"
     "        set|rm|get|list|log|plan|apply|status|maint|ready|replace|bind|revoke|agents)\n"
@@ -2432,6 +2617,8 @@ int main(int argc, char **argv)
             rc = cmd_replace(&o, cluster);
         else if (!strcmp(cmd, "bind"))
             rc = cmd_bind(&o, cluster);
+        else if (!strcmp(cmd, "logs"))
+            rc = cmd_logs(&o, cluster);
         else if (!strcmp(cmd, "enroll"))
             rc = cmd_enroll(&o, cluster);
         else if (!strcmp(cmd, "revoke"))

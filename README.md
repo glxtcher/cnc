@@ -244,6 +244,16 @@ with the user:
 A record's message comes last, after `#`. `cnc serve` logs its events the same
 way: `[time] [peer or node] what`, including failed handshakes.
 
+Those events are kept apart from the change log, in `$CNC_HOME/<cluster>/events`
+(moved to `events.1` past 4 MiB, or `CNC_EVENTS_MAX` bytes):
+
+```sh
+cnc logs                      # connections, enrollments, fact reports, failures
+cnc logs app[2]               # one node, by address or host name; or a peer address
+cnc logs --failed --since 1h  # failed handshakes, unknown keys, used tokens; then a count per peer
+cnc logs -f                   # follow
+```
+
 On a terminal, output is colored: addresses blue, old values red, new values
 green, users cyan, record ids yellow, origins and messages dim, and ok, pending
 and failed states green, yellow and red. `--color=always|never|auto` or

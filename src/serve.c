@@ -24,6 +24,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <spawn.h>
@@ -57,20 +58,74 @@ typedef struct {
     uint8_t tok_id[8];
 } client_t;
 
+/* ---- the event log ----
+ *
+ * Every event goes to stderr as "[time] [who] what", and to $store/events as
+ * "TIME<TAB>WHO<TAB>ok|fail<TAB>WHAT" (UTC), apart from the change log: it is
+ * what happened on the wire, not what changed. "cnc logs" reads it. Past
+ * CNC_EVENTS_MAX bytes (default 4 MiB) it moves to events.1, and the one
+ * before that goes.
+ */
+static char *events_path;
+static pthread_mutex_t events_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void vlog(int failed, const char *who, const char *fmt, va_list ap)
+{
+    char ts[32], iso[32], line[1024];
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", &tm);
+    gmtime_r(&now, &tm);
+    strftime(iso, sizeof iso, "%Y-%m-%dT%H:%M:%SZ", &tm);
+    vsnprintf(line, sizeof line, fmt, ap);
+    for (char *p = line; *p; p++)
+        if (*p == '\t' || *p == '\n')
+            *p = ' ';
+    fprintf(stderr, "[%s] [%s] %s\n", ts, who, line);
+    if (!events_path)
+        return;
+    pthread_mutex_lock(&events_lock);
+    {
+        struct stat st;
+        const char *e = getenv("CNC_EVENTS_MAX");
+        long max = e && atol(e) > 0 ? atol(e) : 4L << 20;
+        if (stat(events_path, &st) == 0 && st.st_size >= max) {
+            char *old = xasprintf("%s.1", events_path);
+            rename(events_path, old);
+            free(old);
+        }
+        int fd = open(events_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
+        if (fd >= 0) {
+            char *rec = xasprintf("%s\t%s\t%s\t%s\n", iso, who, failed ? "fail" : "ok", line);
+            if (write(fd, rec, strlen(rec)) < 0) {
+                /* the event is on stderr still */
+            }
+            free(rec);
+            close(fd);
+        }
+    }
+    pthread_mutex_unlock(&events_lock);
+}
+
 /* one line per event: [time] [who] what */
 static void logmsg(const char *who, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void logmsg(const char *who, const char *fmt, ...)
 {
-    char ts[32], line[1024];
-    time_t now = time(NULL);
-    struct tm tm;
     va_list ap;
-    localtime_r(&now, &tm);
-    strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", &tm);
     va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
+    vlog(0, who, fmt, ap);
     va_end(ap);
-    fprintf(stderr, "[%s] [%s] %s\n", ts, who, line);
+}
+
+/* the same, for something that went wrong: a handshake, a key, a token */
+static void logfail(const char *who, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void logfail(const char *who, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vlog(1, who, fmt, ap);
+    va_end(ap);
 }
 
 /* ---- the journal, shared with the command line ---- */
@@ -247,14 +302,14 @@ static void enroll(client_t *cl, conn_t *c)
     if (conn_recv(c, &m) < 0 || m.type != MSG_ENROLL) {
         if (m.type)
             send_error(c, m.stream, "expected an enrollment request");
-        logmsg(cl->peer, "enrollment broke off");
+        logfail(cl->peer, "enrollment broke off");
         msg_free(&m);
         return;
     }
     host = tlv_get_str(m.body, m.len, 1, 0);
     if (load_cluster(srv, &cs, &err) < 0) {
         send_error(c, m.stream, "controller: %s", err);
-        logmsg(cl->peer, "%s", err);
+        logfail(cl->peer, "%s", err);
         goto out;
     }
     name = xasprintf("%s[%d]", cl->tok_group, cl->tok_index);
@@ -265,12 +320,12 @@ static void enroll(client_t *cl, conn_t *c)
     }
     if (token_claim(srv->store, cl->tok_id) < 0) {
         send_error(c, m.stream, "this token was already used");
-        logmsg(cl->peer, "token for %s used twice", name);
+        logfail(cl->peer, "token for %s used twice", name);
         goto out_c;
     }
     if (agent_key_save(srv->store, nd->group, nd->index, c->peer, &err) < 0) {
         send_error(c, m.stream, "controller: %s", err);
-        logmsg(cl->peer, "%s", err);
+        logfail(cl->peer, "%s", err);
         goto out_c;
     }
     hex_encode(c->peer, 32, keyhex);
@@ -484,7 +539,7 @@ static void facts(client_t *cl, const char *name, const char *group, int index, 
             break;
         }
         if (!fact_ok(k, v) || strv_find(&np, k) >= 0) {
-            logmsg(name, "fact %s dropped (not a plain path and value)", k);
+            logfail(name, "fact %s dropped (not a plain path and value)", k);
             free(k);
             free(v);
             continue;
@@ -582,7 +637,7 @@ static void agent_session(client_t *cl, conn_t *c)
         char kh[65];
         hex_encode(c->peer, 32, kh);
         send_error(c, 0, "unknown agent key %.16s: enroll this node first (cnc enroll)", kh);
-        logmsg(cl->peer, "unknown agent key %.16s, closed", kh);
+        logfail(cl->peer, "unknown agent key %.16s, closed", kh);
         return;
     }
     name = xasprintf("%s[%d]", group, index);
@@ -645,7 +700,7 @@ static void *client_task(void *arg)
     conn_t c;
 
     if (conn_accept_any(&c, cl->fd, cl->srv->priv, psk_lookup, cl) < 0) {
-        logmsg(cl->peer, "handshake failed (wrong or expired token, or not a cnc agent)");
+        logfail(cl->peer, "handshake failed (wrong or expired token, or not a cnc agent)");
         close(cl->fd);
     } else {
         if (c.pattern == NOISE_XXPSK3)
@@ -907,6 +962,7 @@ int serve_main(const char *store, const char *cluster, const char *listen_spec, 
     task_t *t;
 
     srv.store = store;
+    events_path = xasprintf("%s/events", store);
     srv.cluster = cluster;
     srv.version = version;
     srv.self = realpath("/proc/self/exe", NULL);
