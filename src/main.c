@@ -6,6 +6,8 @@
 #include "journal.h"
 #include "resolve.h"
 #include "serve.h"
+#include "snapshot.h"
+#include "backup.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -56,7 +58,11 @@ static const char *usage_text =
     "                                     [time] [user] #record kind: change  # message\n"
     "  show ID                            one record as stored\n"
     "  undo ID [ADDR]                     a new change that takes back record ID (or part of it)\n"
-    "  fsck                               check the journal's hash chain\n"
+    "  fsck                               check the journal's hash chain, and each snapshot against it\n"
+    "  backup FILE|-                      the cluster's store in one file: journal, snapshot,\n"
+    "                                     controller keys, agents, node states, file versions\n"
+    "  restore FILE|- [-i]                check a backup and put it in place; an existing store\n"
+    "                                     is moved aside, not removed\n"
     "  complete WORD                      completion candidates for an address\n"
     "\n"
     "  replace NODE --with HOST           new hardware for a node: it keeps its index, roles and\n"
@@ -247,15 +253,18 @@ static void store_open(store_t *s, const char *name, int lock)
     if (s->j.bad)
         die("journal is damaged: %s (cnc fsck)", s->j.bad_why);
     cluster_init(&s->c, name);
-    if (journal_replay(&s->j, &s->c, &err) < 0)
+    if (cluster_load(s->dir, &s->j, &s->c, &err) < 0)
         die("%s", err);
     facts_attach(&s->c, s->dir);
 }
 
 static void store_close(store_t *s)
 {
-    if (s->lockfd >= 0)
+    if (s->lockfd >= 0) {
+        /* still under the lock: a snapshot when enough records came since the last */
+        snapshot_maybe(s->dir, &s->j, s->c.name);
         close(s->lockfd);
+    }
     journal_free(&s->j);
     cluster_free(&s->c);
     free(s->dir);
@@ -355,7 +364,7 @@ static int commit(store_t *s, const opts_t *o, const char *kind, op_t *ops, int 
         die("%s", err);
 
     cluster_init(&after, s->c.name);
-    if (journal_replay(&s->j, &after, &err) < 0)
+    if (cluster_load(s->dir, &s->j, &after, &err) < 0)
         die("%s", err);
     facts_attach(&after, s->dir);
     for (int i = 0; i < nops; i++)
@@ -838,7 +847,7 @@ static int cmd_batch(const opts_t *o, const char *cluster)
     cluster_init(&s.c, cluster);
     {
         char *e = NULL;
-        if (journal_replay(&s.j, &s.c, &e) < 0)
+        if (cluster_load(s.dir, &s.j, &s.c, &e) < 0)
             die("%s", e);
         facts_attach(&s.c, s.dir);
     }
@@ -1299,6 +1308,68 @@ static int cmd_undo(const opts_t *o, const char *cluster)
     return rc;
 }
 
+/* each snapshot in a store must be what a full replay gives at its record */
+static int fsck_snapshots_in(const char *dir, const char *cluster, const journal_t *j, int *count)
+{
+    char *err = NULL;
+    int *ids, n = snapshot_ids(dir, &ids), at = 0, bad = 0;
+    cluster_t c;
+
+    cluster_init(&c, cluster);
+    for (int i = 0; i < n; i++) {
+        char *sp = xasprintf("%s/snapshots/%d", dir, ids[i]), *text = read_file(sp, NULL), *want, *hash = NULL;
+        cluster_t t;
+        int id;
+        cluster_init(&t, cluster);
+        if (!text) {
+            printf("%s: cannot read it\n", sp);
+            bad++;
+        } else if (snapshot_parse(text, &t, &id, &hash, &err) < 0) {
+            printf("%s: damaged: %s\n", sp, err);
+            free(err);
+            err = NULL;
+            bad++;
+        } else if (id != ids[i] || id > j->n || strcmp(hash, j->r[id - 1].hash)) {
+            printf("%s: does not fit this journal (#%d)\n", sp, id);
+            bad++;
+        } else if (journal_replay_range(j, at, id, &c, &err) < 0) {
+            printf("%s: %s\n", sp, err);
+            free(err);
+            err = NULL;
+            bad++;
+        } else {
+            at = id;
+            want = snapshot_text(&c, id, j->r[id - 1].hash);
+            if (strcmp(want, text)) {
+                printf("%s: differs from a replay of the journal to #%d\n", sp, id);
+                bad++;
+            }
+            free(want);
+        }
+        cluster_free(&t);
+        free(hash);
+        free(text);
+        free(sp);
+    }
+    cluster_free(&c);
+    if (n)
+        free(ids);
+    *count = n;
+    return bad ? -1 : 0;
+}
+
+static int fsck_snapshots(const char *cluster, const journal_t *j)
+{
+    char *dir = xasprintf("%s/%s", home(), cluster);
+    int n, rc = fsck_snapshots_in(dir, cluster, j, &n);
+    if (n && !rc)
+        printf("%d snapshot%s, each the same as a replay to its record\n", n, n == 1 ? "" : "s");
+    else if (rc)
+        printf("a snapshot that does not fit is skipped when loading; remove it and the next write makes a new one\n");
+    free(dir);
+    return rc;
+}
+
 static int cmd_fsck(const opts_t *o, const char *cluster)
 {
     char *path = xasprintf("%s/%s/journal", home(), cluster), *err = NULL;
@@ -1318,6 +1389,8 @@ static int cmd_fsck(const opts_t *o, const char *cluster)
         printf("%s: ends in an incomplete record after #%d\n", path, j.n);
         rc = 1;
     }
+    if (!j.bad && fsck_snapshots(cluster, &j) < 0)
+        rc = 1;
     journal_free(&j);
     free(path);
     return rc;
@@ -2771,6 +2844,191 @@ static int cmd_drift(const opts_t *o, const char *cluster)
     }
 }
 
+/* ---- backup and restore ---- */
+
+static int cmd_backup(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    char *snap, *data, *err = NULL;
+    size_t len;
+    int nfiles;
+    const char *to = o->args.n >= 2 ? o->args.v[1] : NULL;
+
+    if (!to)
+        die("usage: cnc backup FILE (or - for stdout)");
+    /* under the lock, so that no record comes in halfway */
+    store_open(&s, cluster, 1);
+    snap = s.j.n ? snapshot_text(&s.c, s.j.n, s.j.r[s.j.n - 1].hash) : NULL;
+    data = backup_make(s.dir, &s.j, cluster, snap, &len, &nfiles, &err);
+    if (!data)
+        die("%s", err);
+    if (!strcmp(to, "-")) {
+        if (fwrite(data, 1, len, stdout) != len || fflush(stdout) != 0)
+            die("cannot write the backup: %s", strerror(errno));
+    } else if (write_file_atomic(to, data, len, 0600) < 0) {
+        die("cannot write %s: %s", to, strerror(errno));
+    }
+    /* the summary goes where it does not mix with the backup */
+    {
+        FILE *out = strcmp(to, "-") ? stdout : stderr;
+        char *kp = xasprintf("%s/keys/controller.key", s.dir);
+        struct stat st;
+        fprintf(out, "backup of %s: %d records up to #%d, %d files, %zu bytes%s%s\n", cluster, s.j.n, s.j.n, nfiles,
+                len, strcmp(to, "-") ? ", in " : "", strcmp(to, "-") ? to : "");
+        if (stat(kp, &st) == 0)
+            fprintf(out, "it holds the controller's private key: keep it where only you can read it\n");
+        free(kp);
+    }
+    free(data);
+    free(snap);
+    store_close(&s);
+    return 0;
+}
+
+static int cmd_restore(const opts_t *o)
+{
+    const char *from = o->args.n >= 2 ? o->args.v[1] : NULL;
+    char *data, *err = NULL, *dir, *tmp, *jp, *bak = NULL;
+    size_t len = 0;
+    backup_t b;
+    journal_t j;
+    cluster_t c;
+    struct stat st;
+    int exists, snaps = 0, agents = 0, versions = 0, has_key = 0;
+
+    if (!from)
+        die("usage: cnc restore FILE (or - for stdin) [-i]");
+    if (!strcmp(from, "-")) {
+        sb_t in = {0};
+        char buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, stdin)) > 0)
+            sb_addn(&in, buf, n);
+        len = in.len;
+        data = sb_take(&in);
+    } else if (!(data = read_file(from, &len))) {
+        die("cannot read %s: %s", from, strerror(errno));
+    }
+    if (backup_parse(data, len, &b, &err) < 0)
+        die("%s: %s", from, err);
+    if (strpbrk(b.cluster, ".[]:@/ \t") || !*b.cluster)
+        die("%s: the cluster name '%s' is not a plain word", from, b.cluster);
+
+    /* unpacked next to the stores, then checked like a store before it takes the place of one */
+    mkdir(home(), 0750);
+    dir = xasprintf("%s/%s", home(), b.cluster);
+    tmp = xasprintf("%s/.restore-%s.%d", home(), b.cluster, (int)getpid());
+    if (backup_unpack(&b, tmp, &err) < 0) {
+        rmtree(tmp);
+        die("%s", err);
+    }
+    jp = xasprintf("%s/journal", tmp);
+    if (journal_load(jp, &j, &err) < 0) {
+        rmtree(tmp);
+        die("%s: %s", from, err);
+    }
+    if (!j.n || j.bad || j.torn || j.n != b.records || strcmp(j.r[j.n - 1].hash, b.last)) {
+        rmtree(tmp);
+        die("%s: the journal in it is not the one it was made from: %s", from,
+            j.bad ? j.bad_why : j.torn ? "it ends in an incomplete record" : "records or last hash differ");
+    }
+    /* a full replay, and every snapshot in it the same as that replay */
+    cluster_init(&c, b.cluster);
+    if (journal_replay(&j, &c, &err) < 0) {
+        rmtree(tmp);
+        die("%s: %s", from, err);
+    }
+    cluster_free(&c);
+    if (fsck_snapshots_in(tmp, b.cluster, &j, &snaps) < 0) {
+        rmtree(tmp);
+        die("%s: a snapshot in it does not fit its journal", from);
+    }
+    for (int i = 0; i < b.n; i++) {
+        size_t pl = strlen(b.f[i].path);
+        if (!strcmp(b.f[i].path, "keys/controller.key"))
+            has_key = 1;
+        if (!strncmp(b.f[i].path, "agents/", 7) && pl > 4 && !strcmp(b.f[i].path + pl - 4, ".pub"))
+            agents++;
+        if (!strncmp(b.f[i].path, "nodes/", 6) && pl > 9 && !strcmp(b.f[i].path + pl - 9, ".versions"))
+            versions++;
+    }
+
+    exists = stat(dir, &st) == 0;
+    {
+        char t1[32], t2[32];
+        printf("backup of %s made %s: %d records, the last #%d at %s by %s; hash chain intact\n", b.cluster,
+               local_time(b.time, t1), j.n, j.n, local_time(j.r[j.n - 1].time, t2), j.r[j.n - 1].author);
+    }
+    printf("  %d files: %d enrolled agent%s, file versions of %d node%s, %d snapshot%s%s\n", b.n, agents,
+           agents == 1 ? "" : "s", versions, versions == 1 ? "" : "s", snaps, snaps == 1 ? "" : "s",
+           has_key ? ", the controller's keys" : "");
+    if (exists) {
+        char when[32];
+        time_t now = time(NULL);
+        struct tm tm;
+        strv_t online = {0};
+        localtime_r(&now, &tm);
+        strftime(when, sizeof when, "%Y%m%d-%H%M%S", &tm);
+        bak = xasprintf("%s.before-restore-%s", dir, when);
+        if (o->write && ctl_online(dir, &online) == 0) {
+            strv_free(&online);
+            rmtree(tmp);
+            die("cnc serve is running for %s: stop it first, then restore and start it again", b.cluster);
+        }
+        strv_free(&online);
+        printf("the store %s is there: it %s to %s\n", dir, o->write ? "moved" : "would move", bak);
+    }
+    if (!o->write) {
+        rmtree(tmp);
+        printf("restore into %s\ndry run: add -i to do it\n", dir);
+    } else {
+        char *lp = xasprintf("%s/lock", dir), *cur = xasprintf("%s/current", home());
+        int lfd = -1;
+        if (exists) {
+            /* no cnc writes in between */
+            lfd = open(lp, O_RDWR | O_CREAT, 0640);
+            if (lfd < 0 || flock(lfd, LOCK_EX | LOCK_NB) < 0) {
+                rmtree(tmp);
+                die("%s is locked by another cnc", lp);
+            }
+            if (rename(dir, bak) < 0) {
+                rmtree(tmp);
+                die("cannot move %s to %s: %s", dir, bak, strerror(errno));
+            }
+        }
+        if (rename(tmp, dir) < 0) {
+            int e = errno;
+            if (exists)
+                rename(bak, dir);
+            rmtree(tmp);
+            die("cannot move the restored store into %s: %s", dir, strerror(e));
+        }
+        if (lfd >= 0)
+            close(lfd);
+        if (stat(cur, &st) < 0) {
+            FILE *f = fopen(cur, "w");
+            if (f) {
+                fprintf(f, "%s\n", b.cluster);
+                fclose(f);
+            }
+        }
+        printf("restored %s into %s\n", b.cluster, dir);
+        if (agents)
+            printf("agents reconnect once cnc serve runs here and the address they were enrolled with "
+                   "reaches this machine\n");
+        free(lp);
+        free(cur);
+    }
+    journal_free(&j);
+    backup_free(&b);
+    free(data);
+    free(jp);
+    free(dir);
+    free(tmp);
+    free(bak);
+    return 0;
+}
+
 static int cmd_agents(const opts_t *o, const char *cluster)
 {
     store_t s;
@@ -2987,7 +3245,7 @@ static const char *bash_completion =
     "            -*) ;; *) cmd=${COMP_WORDS[i]}; break ;; esac\n"
     "    done\n"
     "    if [[ -z $cmd ]]; then\n"
-    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind versions diff drift log logs show undo fsck complete enroll revoke agents serve' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind versions diff drift log logs show undo fsck backup restore complete enroll revoke agents serve' -- \"$cur\"))\n"
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
@@ -3053,6 +3311,8 @@ int main(int argc, char **argv)
         rc = cmd_init(&o);
     else if (!strcmp(cmd, "use"))
         rc = cmd_use(&o);
+    else if (!strcmp(cmd, "restore"))
+        rc = cmd_restore(&o);
     else {
         cluster = current_cluster(&o);
         if (!strcmp(cmd, "group"))
@@ -3077,6 +3337,8 @@ int main(int argc, char **argv)
             rc = cmd_undo(&o, cluster);
         else if (!strcmp(cmd, "fsck"))
             rc = cmd_fsck(&o, cluster);
+        else if (!strcmp(cmd, "backup"))
+            rc = cmd_backup(&o, cluster);
         else if (!strcmp(cmd, "complete"))
             rc = cmd_complete(&o, cluster);
         else if (!strcmp(cmd, "plan"))

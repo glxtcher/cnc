@@ -15,6 +15,7 @@
 #include "ctl.h"
 #include "io.h"
 #include "journal.h"
+#include "snapshot.h"
 #include "../vendor/libtp/tp.h"
 #include "../vendor/monocypher/monocypher.h"
 
@@ -151,6 +152,8 @@ static int record(server_t *srv, const char *author, const char *kind, const op_
             *err = xasprintf("journal is damaged: %s", j.bad_why);
         else
             rc = journal_append(jp, &j, author, kind, NULL, ops, nops, err) < 0 ? -1 : 0;
+        if (rc == 0)
+            snapshot_maybe(srv->store, &j, srv->cluster);
         journal_free(&j);
     }
     if (fd >= 0)
@@ -167,7 +170,7 @@ static int load_cluster(server_t *srv, cluster_t *c, char **err)
     int rc = -1;
     cluster_init(c, srv->cluster);
     if (journal_load(jp, &j, err) == 0) {
-        rc = journal_replay(&j, c, err);
+        rc = cluster_load(srv->store, &j, c, err) < 0 ? -1 : 0;
         journal_free(&j);
     }
     free(jp);

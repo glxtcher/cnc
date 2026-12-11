@@ -71,4 +71,7 @@ int eval_calc(const kvlist_t *state, const char *expr, char **out, char **err);
 /* the confctl to run: $CNC_CONFCTL, the vendored copy, or confctl in PATH */
 const char *confctl_path(void);
 
+/* removes a directory and everything in it (or a file) */
+void rmtree(const char *path);
+
 #endif

@@ -494,7 +494,7 @@ static char *file_action(const char *path)
     return NULL;
 }
 
-static void rmtree(const char *path)
+void rmtree(const char *path)
 {
     DIR *d = opendir(path);
     struct dirent *e;

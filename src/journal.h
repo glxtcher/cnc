@@ -40,6 +40,8 @@ int journal_append(const char *path, journal_t *j, const char *author, const cha
 
 /* replays the journal into a cluster; fails on an op that does not fit */
 int journal_replay(const journal_t *j, cluster_t *c, char **err);
+/* only records [from, to) by position: the ones after a snapshot */
+int journal_replay_range(const journal_t *j, int from, int to, cluster_t *c, char **err);
 
 /* applies one op to the cluster; for set/rm it checks the old value when strict */
 int op_apply(cluster_t *c, const op_t *o, char **err);
