@@ -305,6 +305,23 @@ int node_value(cluster_t *c, const node_t *n, const char *path, char **value, ch
             *value = v;
             return 0;
         }
+        /* front[N].server[HOST]: derived from front[N].back, see front_servers */
+        if (!strncmp(path, "front[", 6) && strstr(path, "].server[")) {
+            kvlist_t st;
+            int found = 1;
+            if (node_state(c, n, &st, err) < 0)
+                return -1;
+            for (int i = 0; i < st.n; i++)
+                if (!strcmp(st.v[i].path, path)) {
+                    free(*origin);
+                    *value = xstrdup(st.v[i].value);
+                    *origin = st.v[i].origin ? xstrdup(st.v[i].origin) : NULL;
+                    found = 0;
+                    break;
+                }
+            kvlist_free(&st);
+            return found;
+        }
         return 1;
     }
     key = xasprintf("%s[%d].%s", n->group, n->index, path);
@@ -338,6 +355,125 @@ int level_value(cluster_t *c, const char *group, const char *path, char **value,
     pop();
     free(key);
     return rc;
+}
+
+/* ---- load balancer fronts ----
+ *
+ *   front[https].back = cache[*]      the nodes behind it (an address, no @)
+ *   front[https].back_port = 80       their port; default: the front's listen port
+ *   front[https].back_net = vpc       which net.<purpose>.addr to use; default vpc
+ *
+ * give one derived setting per node behind the front, which the lb module
+ * turns into a server line, and which changes when a node's address does:
+ *
+ *   front[https].server[cache-1] = 10.0.3.1:80 check
+ *
+ * A node in maintenance (cnc.state = maint) keeps its line, disabled.
+ */
+static const kv_t *kv_in(const kvlist_t *l, const char *path)
+{
+    for (int i = 0; i < l->n; i++)
+        if (!strcmp(l->v[i].path, path))
+            return &l->v[i];
+    return NULL;
+}
+
+int front_servers(cluster_t *c, kvlist_t *st, char **err)
+{
+    int n0 = st->n;
+    for (int i = 0; i < n0; i++) {
+        const char *p = st->v[i].path, *close;
+        char *name, *k, *port = NULL, *net;
+        const kv_t *kp, *kl, *kn;
+        addr_t a;
+        int *idx = NULL, nn;
+        size_t pl = strlen(p);
+
+        if (strncmp(p, "front[", 6) || pl < 12 || strcmp(p + pl - 6, "].back"))
+            continue;
+        close = p + pl - 6;
+        name = xstrndup(p + 6, (size_t)(close - p - 6));
+        k = xasprintf("front[%s].back_port", name);
+        kp = kv_in(st, k);
+        free(k);
+        k = xasprintf("front[%s].listen", name);
+        kl = kv_in(st, k);
+        free(k);
+        k = xasprintf("front[%s].back_net", name);
+        kn = kv_in(st, k);
+        free(k);
+        if (kp)
+            port = xstrdup(kp->value);
+        else if (kl) {
+            const char *colon = strrchr(kl->value, ':');
+            port = xstrdup(colon ? colon + 1 : kl->value);
+        }
+        if (!port || !is_int(port)) {
+            *err = xasprintf("front[%s]: no port for the nodes behind it (set front[%s].back_port or .listen)",
+                             name, name);
+            free(port);
+            free(name);
+            return -1;
+        }
+        net = xstrdup(kn ? kn->value : "vpc");
+        if (addr_parse(c, st->v[i].value, &a, err) < 0) {
+            char *e = xasprintf("front[%s].back: %s", name, *err);
+            free(*err);
+            *err = e;
+            free(port);
+            free(net);
+            free(name);
+            return -1;
+        }
+        nn = addr_nodes(c, &a, &idx, err);
+        addr_free(&a);
+        if (nn < 0) {
+            free(port);
+            free(net);
+            free(name);
+            return -1;
+        }
+        for (int j = 0; j < nn; j++) {
+            node_t *b = &c->nodes[idx[j]];
+            char *ap = xasprintf("net.%s.addr", net), *addr = NULL, *o = NULL, *state = NULL, *o2 = NULL;
+            int r = node_value(c, b, ap, &addr, &o, err);
+            free(ap);
+            free(o);
+            if (r != 0) {
+                if (r == 1)
+                    *err = xasprintf("front[%s]: %s[%d] has no net.%s address", name, b->group, b->index, net);
+                free(addr);
+                free(idx);
+                free(port);
+                free(net);
+                free(name);
+                return -1;
+            }
+            r = node_value(c, b, "cnc.state", &state, &o2, err);
+            free(o2);
+            if (r < 0) {
+                free(addr);
+                free(idx);
+                free(port);
+                free(net);
+                free(name);
+                return -1;
+            }
+            st->v = xrealloc(st->v, sizeof(kv_t) * (size_t)(st->n + 1));
+            st->v[st->n].path = xasprintf("front[%s].server[%s]", name, b->host);
+            st->v[st->n].value = xasprintf("%s:%s check%s", addr, port,
+                                           r == 0 && !strcmp(state, "maint") ? " disabled" : "");
+            st->v[st->n].origin = xasprintf("derived from front[%s].back", name);
+            st->n++;
+            free(addr);
+            free(state);
+        }
+        free(idx);
+        free(port);
+        free(net);
+        free(name);
+    }
+    return 0;
 }
 
 static int kv_cmp(const void *a, const void *b)
@@ -387,6 +523,10 @@ int node_state(cluster_t *c, const node_t *n, kvlist_t *out, char **err)
         out->n++;
     }
     strv_free(&paths);
+    if (front_servers(c, out, err) < 0) {
+        kvlist_free(out);
+        return -1;
+    }
     qsort(out->v, (size_t)out->n, sizeof(kv_t), kv_cmp);
     return 0;
 }

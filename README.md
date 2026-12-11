@@ -23,7 +23,7 @@ values change, including nodes that only reference the changed value.
 `set -i` changes the desired state. `apply` brings the nodes to it:
 
 ```sh
-cnc status              # per node: last applied record, settings still to apply
+cnc status              # per node: last applied record, settings still to apply, maintenance
 cnc plan                # what apply would change, per node and layer
 cnc apply -i            # do it; the result per node goes into the log
 ```
@@ -155,6 +155,44 @@ agents cost a little memory and no thread. Reads and completion run
 `cnc get` / `cnc complete` as a child process: agents see exactly what the
 command line shows.
 
+## Load balancers and maintenance
+
+A load balancer front is named by its use and says which nodes are behind it,
+as a node selector (no `@`):
+
+```sh
+cnc set lb.web.front[https].listen 443 -i
+cnc set lb.web.front[https].tls on -i                # crt: front[https].crt
+cnc set lb.web.front[https].back 'cache[*]' -i
+cnc set lb.web.front[https].back_port 80 -i          # default: the listen port
+cnc get lb.web[0].front[https].server[cache-1]       # 10.0.4.1:80 check
+```
+
+Each node behind it gives a derived setting `front[NAME].server[HOST]`, its
+`net.vpc.addr` (or `.back_net`) and port. A node added to `cache` shows up on
+the balancers in the plan. `.proto` is `http` (default) or `tcp`;
+`.balance` is passed on. The `front` layer is written as HAProxy config
+through confctl (`frontend NAME`, `backend NAME`, one `server` line per node).
+`udp` fronts need another engine and say so in the plan.
+
+```sh
+cnc maint cache[0]            # the plan: which balancers, which server lines
+cnc maint cache[0] -i         # drain, then out of service
+cnc ready cache[0] -i         # back in, waiting for the health check
+cnc status                    # "in maintenance"
+```
+
+`cnc maint` writes `cnc.state = maint` for the node. On every balancer the node
+is behind, the agent first drains the server through HAProxy's runtime API
+(`set server B/S state drain`, then `show stat` until its sessions are gone or
+`--timeout`, default 120s, then `state maint`). Then the `front` layer alone is
+applied, so the server line says `disabled` and a reload keeps it out. Other
+pending changes on the balancer stay pending. `cnc ready` goes the other way:
+config first, then `state ready`, and it waits until the check says UP. Each
+step's result goes into the log. A balancer without an agent gets the config
+change only. The agent finds the runtime socket at `CNCD_HAPROXY_SOCK`
+(default `/run/haproxy/admin.sock`, which needs `stats socket ... level admin`).
+
 ## The store
 
 `$CNC_HOME/<cluster>/journal` (default `/var/lib/cnc`) is an append-only text
@@ -174,6 +212,9 @@ token for enrollment), then framed, typed messages with TLV bodies
 (`src/conn.h`). The Noise code passes cacophony's test vectors.
 
 The agent enrolls, reports facts, reads values, completes addresses and
-applies changes over it (`cnc serve`, `cncd`).
+applies changes over it (`cnc serve`, `cncd`). Load balancer fronts become
+HAProxy config, and `cnc maint` / `cnc ready` drain nodes through HAProxy's
+runtime API.
 
-Next: maintenance (drain, rolling restarts, node replacement).
+Next: rolling apply (`--rolling N`, canaries, health gates), then node
+replacement.

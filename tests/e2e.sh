@@ -13,7 +13,8 @@ export CNC_HOME CNC_USER
 unset CNC_CLUSTER
 server=
 agent=
-trap '[ -n "$agent" ] && kill $agent 2>/dev/null; [ -n "$server" ] && kill $server 2>/dev/null; rm -rf "$CNC_HOME"' EXIT
+hap=
+trap '[ -n "$hap" ] && kill $hap 2>/dev/null; [ -n "$agent" ] && kill $agent 2>/dev/null; [ -n "$server" ] && kill $server 2>/dev/null; rm -rf "$CNC_HOME"' EXIT
 
 pass=0
 fail=0
@@ -89,7 +90,9 @@ set app.nginx.worker_processes 4
 set app[master].nginx.worker_processes 8
 set lb.web.front[https].proto http
 set lb.web.front[https].listen 443
-set lb.web.front[https].back {{ @cache[*].net.vpc.ipv4 }}
+set lb.web.front[https].back cache[*]
+set lb.web.front[https].back_port 80
+set lb.web.monitor.target {{ @cache[*].net.vpc.ipv4 }}
 set cache.varnish.backend[app].host {{ @app[*].net.vpc.ipv4 }}
 set search.opensearch.jvm.heap {{ hw.ram / 2 }}
 EOF
@@ -107,7 +110,8 @@ expect "several nodes" "prod.app[0].net.vpc.ipv4 = 10.0.3.1/16
 prod.app[1].net.vpc.ipv4 = 10.0.3.2/16
 prod.app[2].net.vpc.ipv4 = 10.0.3.3/16" c get 'app[*].net.vpc.ipv4'
 expect "reference list" "10.0.3.1/16, 10.0.3.2/16, 10.0.3.3/16" c get cache[0].varnish.backend[app].host
-expect "nested reference" "10.0.4.1/16" c get lb.web[0].front[https].back
+expect "nested reference" "10.0.4.1/16" c get lb.web[0].monitor.target
+expect "front server line" "10.0.4.1:80 check" c get lb.web[0].front[https].server[cache-1]
 expect "range" "prod.app[1].net.vpc.ipv4 = 10.0.3.2/16
 prod.app[2].net.vpc.ipv4 = 10.0.3.3/16" c get 'app[1..2].net.vpc.ipv4'
 expect "calc kept for the node" "{{ hw.ram / 2 }}" c get search[os-4].opensearch.jvm.heap
@@ -254,6 +258,41 @@ vm.swappiness = 10" cat "$sim/app.1/etc/sysctl.d/90-cnc.conf"
     contains "failed layer stays pending" "settings" l status app[0]
     l set cache[0].hw.ram '{{ rm }}' -i >/dev/null
     contains "plan names the missing fact" "hw.ram is not known on this node (the agent reports it)" l plan cache
+
+    # a load balancer front: one server line per node behind it, disabled in maintenance
+    l group add lb -i >/dev/null
+    l node add lb lb-1 -i >/dev/null
+    l set app[1].net.vpc.ipv4 10.0.3.2/16 -i >/dev/null 2>&1
+    l set lb.front[web].listen 80 -i >/dev/null
+    l set lb.front[web].back 'app[*]' -i >/dev/null
+    l set lb.front[web].balance roundrobin -i >/dev/null
+    contains "derived server" "front[web].server[app-2] = 10.0.3.2:80 check  # derived from front[web].back" l list lb[0] --origin
+    l apply lb -i >/dev/null || bad "apply lb"
+    hcfg=$sim/lb.0/etc/haproxy/haproxy.cfg
+    contains "haproxy frontend" "frontend web
+    bind *:80
+    mode http
+    default_backend web" cat "$hcfg"
+    contains "haproxy servers" "    server app-1 10.0.3.10:80 check
+    server app-2 10.0.3.2:80 check" cat "$hcfg"
+    l set lb.sysctl.vm.swappiness 5 -i >/dev/null
+    out=$(l maint app[1] 2>&1)
+    case $out in *"front[web].server[app-2]: 10.0.3.2:80 check -> 10.0.3.2:80 check disabled"*"(no agent: config only)"*) ok ;;
+        *) bad "maint dry run"; echo "$out" >&2 ;; esac
+    case $(cat "$hcfg") in *disabled*) bad "maint dry run wrote the config" ;; *) ok ;; esac
+    contains "maint" "no agent; the config alone does it" l maint app[1] -i
+    contains "disabled in config" "server app-2 10.0.3.2:80 check disabled" cat "$hcfg"
+    contains "status shows maintenance" "in maintenance" l status app[1]
+    contains "maint applies only the front" "1 setting" l status lb
+    contains "maint twice" "already in maintenance" l maint app[1] -i
+    l ready app[1] -i >/dev/null || bad "ready"
+    out=$(cat "$hcfg")
+    case $out in *disabled*) bad "ready left the server disabled"; echo "$out" >&2 ;; *) ok ;; esac
+    contains "ready in log" "ready app[1]" l log
+    l set lb.front[dns].proto udp -i >/dev/null
+    l set lb.front[dns].listen 53 -i >/dev/null
+    l set lb.front[dns].back 'app[*]' -i >/dev/null
+    contains "udp front" "udp needs another engine than HAProxy" l plan lb
 else
     echo "e2e: python3 not found; apply tests need it for confctl" >&2
     bad "python3 missing"
@@ -355,7 +394,8 @@ EOF
     tok=$(printf '%s\n' "$out" | awk '$1 == "cncd" && $2 == "enroll" {print $4}')
     a() { CNCD_HOME=$CNC_HOME/agent1 CNCD_ROOT=$node CNCD_SYSTEMCTL=$CNC_HOME/systemctl "$CNCD" "$@"; }
     a enroll "$ctl" "$tok" >/dev/null || bad "enroll db[0]"
-    CNCD_HOME=$CNC_HOME/agent1 CNCD_ROOT=$node CNCD_SYSTEMCTL=$CNC_HOME/systemctl "$CNCD" run 2>"$CNC_HOME/agent1.log" &
+    CNCD_HOME=$CNC_HOME/agent1 CNCD_ROOT=$node CNCD_SYSTEMCTL=$CNC_HOME/systemctl \
+        CNCD_HAPROXY_SOCK=$CNC_HOME/haproxy.sock "$CNCD" run 2>"$CNC_HOME/agent1.log" &
     agent=$!
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
         f agents db | grep -q ' yes ' && break
@@ -399,6 +439,46 @@ EOF
     case $out in *"0 failed"*) ok ;; *) bad "apply after drift"; echo "$out" >&2 ;; esac
     contains "applied after drift" "worker_processes 8;" cat "$node/etc/nginx/nginx.conf"
     contains "drift kept" "# changed meanwhile" cat "$node/etc/nginx/nginx.conf"
+
+    # maintenance through the agent: drained at runtime, then disabled in the config
+    f node add web web-2 -i >/dev/null
+    f set web[0].net.vpc.ipv4 10.0.5.1/16 -i >/dev/null
+    f set web[1].net.vpc.ipv4 10.0.5.2/16 -i >/dev/null
+    f set db.front[web].listen 80 -i >/dev/null
+    f set db.front[web].back_port 8080 -i >/dev/null
+    f set db.front[web].back 'web[*]' -i >/dev/null
+    out=$(f apply db -i 2>&1)
+    case $out in *"node: wrote /etc/haproxy/haproxy.cfg"*"reloaded haproxy"*"0 failed"*) ok ;;
+        *) bad "front through the agent"; echo "$out" >&2 ;; esac
+    contains "haproxy.cfg on the node" "server web-1 10.0.5.1:8080 check" cat "$node/etc/haproxy/haproxy.cfg"
+    python3 "$(dirname "$0")/fake_haproxy.py" "$CNC_HOME/haproxy.sock" "$CNC_HOME/haproxy.log" \
+        web/web-1=3 'web/web-2=2!' 2>"$CNC_HOME/haproxy.err" &
+    hap=$!
+    for i in 1 2 3 4 5 6 7 8 9 10; do [ -S "$CNC_HOME/haproxy.sock" ] && break; sleep 0.2; done
+    out=$(f maint web[0] -i 2>&1)
+    case $out in *"drain web/web-1"*"drained, in maintenance"*"reloaded haproxy"*"0 steps failed"*) ok ;;
+        *) bad "maint through the agent"; echo "$out" >&2 ;; esac
+    expect "runtime commands" "set server web/web-1 state drain
+show stat
+show stat
+show stat
+set server web/web-1 state maint" cat "$CNC_HOME/haproxy.log"
+    contains "disabled on the node" "server web-1 10.0.5.1:8080 check disabled" cat "$node/etc/haproxy/haproxy.cfg"
+    contains "drain in log" "db[0] ok: drain web/web-1: drained, in maintenance" f log
+    contains "drain timeout" "2 sessions still open after 1s" f maint web[1] --timeout 1 -i
+    : > "$CNC_HOME/haproxy.log"
+    out=$(f ready web[0] -i 2>&1)
+    case $out in *"reloaded haproxy"*"ready web/web-1"*"ready, UP"*"0 steps failed"*) ok ;;
+        *) bad "ready through the agent"; echo "$out" >&2 ;; esac
+    contains "ready at runtime" "set server web/web-1 state ready" cat "$CNC_HOME/haproxy.log"
+    contains "enabled on the node" "server web-1 10.0.5.1:8080 check
+    server web-2" cat "$node/etc/haproxy/haproxy.cfg"
+    kill $hap 2>/dev/null
+    wait $hap 2>/dev/null
+    hap=
+    contains "haproxy not running" "failed: HAProxy's runtime socket" f ready web[1] -i
+    fails "failed step exits non-zero" f maint web[1] --timeout 1 -i
+    fails "bad timeout" f maint web[1] --timeout soon
 
     # the agent gone, then the server gone: nothing changes, it stays pending
     kill $agent 2>/dev/null

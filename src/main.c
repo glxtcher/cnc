@@ -37,6 +37,9 @@ static const char *usage_text =
     "  apply [NODES] [-v]                 bring nodes to the desired state: through their agent,\n"
     "                                     or on a simulated node when none is enrolled\n"
     "  status [NODES]                     per node: last applied record, settings still to apply\n"
+    "  maint NODES [--timeout T]          take nodes out of service: drained on every load balancer\n"
+    "                                     front they are behind, then cnc.state = maint\n"
+    "  ready NODES [--timeout T]          back into service, waiting for the health check (T: 120s)\n"
     "  log [ADDR]                         the change log, newest first\n"
     "  show ID                            one record as stored\n"
     "  undo ID [ADDR]                     a new change that takes back record ID (or part of it)\n"
@@ -67,6 +70,7 @@ typedef struct {
     const char *roles;
     const char *cluster;
     const char *listen;
+    const char *timeout;
     strv_t args;    /* positional arguments, not owned */
 } opts_t;
 
@@ -95,6 +99,8 @@ static void parse_opts(int argc, char **argv, opts_t *o)
             o->roles = argv[++i];
         else if (!strcmp(a, "--listen") && i + 1 < argc)
             o->listen = argv[++i];
+        else if (!strcmp(a, "--timeout") && i + 1 < argc)
+            o->timeout = argv[++i];
         else if ((!strcmp(a, "-c") || !strcmp(a, "--cluster")) && i + 1 < argc)
             o->cluster = argv[++i];
         else if (!strcmp(a, "--"))
@@ -1136,22 +1142,274 @@ static int cmd_status(const opts_t *o, const char *cluster)
         node_t *nd = &s.c.nodes[idx[i]];
         int rec = 0, p = node_pending(&s.c, nd, s.dir, &rec);
         char *name = xasprintf("%s.%s[%d]", s.c.name, nd->group, nd->index);
-        char applied[32];
+        char applied[32], *v = NULL, *orig = NULL, *e = NULL;
+        const char *state = "";
+        if (node_value(&s.c, nd, "cnc.state", &v, &orig, &e) == 0 && !strcmp(v, "maint"))
+            state = ", in maintenance";
         if (rec)
             snprintf(applied, sizeof applied, "#%d", rec);
         else
             snprintf(applied, sizeof applied, "never");
         if (p < 0)
-            printf("%-24s %-14s %-10s cannot plan (cnc plan %s)\n", name, nd->host, applied, name);
+            printf("%-24s %-14s %-10s cannot plan (cnc plan %s)%s\n", name, nd->host, applied, name, state);
         else if (p == 0)
-            printf("%-24s %-14s %-10s up to date\n", name, nd->host, applied);
+            printf("%-24s %-14s %-10s up to date%s\n", name, nd->host, applied, state);
         else
-            printf("%-24s %-14s %-10s %d setting%s\n", name, nd->host, applied, p, p == 1 ? "" : "s");
+            printf("%-24s %-14s %-10s %d setting%s%s\n", name, nd->host, applied, p, p == 1 ? "" : "s", state);
         free(name);
+        free(v);
+        free(orig);
+        free(e);
     }
     free(idx);
     store_close(&s);
     return 0;
+}
+
+/* ---- maintenance: nodes out of service and back ----
+ *
+ * A node is taken out of every load balancer front it is behind: on a
+ * balancer with an agent the server is drained through HAProxy's runtime API
+ * first, then the front's config gets the server line "disabled", so a reload
+ * keeps it out. "cnc ready" goes the other way: config first, then the
+ * runtime state, waiting for the health check.
+ */
+
+/* seconds from "90", "90s", "5m", "1h" */
+static int parse_secs(const char *s)
+{
+    char *end;
+    long v = strtol(s, &end, 10);
+    if (end == s || v < 0)
+        return -1;
+    if (!strcmp(end, "") || !strcmp(end, "s"))
+        return (int)v;
+    if (!strcmp(end, "m"))
+        return (int)(v * 60);
+    if (!strcmp(end, "h"))
+        return (int)(v * 3600);
+    return -1;
+}
+
+typedef struct {
+    int lb;           /* index of the balancer node */
+    char *front, *host;
+} lbstep_t;
+
+/* every (balancer, front, server) the given nodes are behind */
+static int lb_steps(cluster_t *c, const int *idx, int n, lbstep_t **out, char **err)
+{
+    int ns = 0;
+    *out = NULL;
+    for (int b = 0; b < c->nnodes; b++) {
+        kvlist_t st;
+        if (node_state(c, &c->nodes[b], &st, err) < 0) {
+            free(*out);
+            return -1;
+        }
+        for (int k = 0; k < st.n; k++) {
+            const char *p = st.v[k].path, *e, *sv;
+            if (strncmp(p, "front[", 6) || !(e = strchr(p + 6, ']')) || strncmp(e, "].server[", 9))
+                continue;
+            sv = e + 9;
+            for (int i = 0; i < n; i++) {
+                const char *h = c->nodes[idx[i]].host;
+                size_t hl = strlen(h);
+                if (strncmp(sv, h, hl) || strcmp(sv + hl, "]"))
+                    continue;
+                *out = xrealloc(*out, sizeof(lbstep_t) * (size_t)(ns + 1));
+                (*out)[ns].lb = b;
+                (*out)[ns].front = xstrndup(p + 6, (size_t)(e - p - 6));
+                (*out)[ns].host = xstrdup(h);
+                ns++;
+            }
+        }
+        kvlist_free(&st);
+    }
+    return ns;
+}
+
+/* one runtime step on a balancer's agent; prints the outcome, adds a res op */
+static int lb_runtime(store_t *s, const lbstep_t *st, const char *act, int timeout, apply_result_t *r)
+{
+    node_t *b = &s->c.nodes[st->lb];
+    tlv_t t = {0};
+    msg_t reply;
+    char *err = NULL, *nn = xasprintf("%s[%d]", b->group, b->index), *detail = NULL, *status = NULL,
+         *full = xasprintf("%s.%s", s->c.name, nn);
+    uint8_t k[32];
+    int ok = 0;
+
+    if (agent_key(s->dir, b->group, b->index, k) < 0) {
+        printf("  %s %s: no agent; the config alone does it\n", full, b->host);
+        free(nn);
+        free(full);
+        return 0;
+    }
+    tlv_add_str(&t, 1, act);
+    tlv_add_str(&t, 2, st->front);
+    tlv_add_str(&t, 3, st->host);
+    tlv_add_u32(&t, 4, (uint32_t)timeout);
+    printf("  %s %s: %s %s/%s\n", full, b->host, act, st->front, st->host);
+    fflush(stdout);
+    if (ctl_call(s->dir, b->group, b->index, MSG_STEP, &t, &reply, &err) < 0) {
+        detail = err;
+    } else if (reply.type != MSG_RESULT) {
+        char *e = tlv_get_str(reply.body, reply.len, 1, 0);
+        detail = xasprintf("the agent cannot do this: %s", e ? e : "no answer");
+        free(e);
+        msg_free(&reply);
+    } else {
+        status = tlv_get_str(reply.body, reply.len, 1, 0);
+        detail = tlv_get_str(reply.body, reply.len, 2, 0);
+        ok = status && !strcmp(status, "ok");
+        msg_free(&reply);
+    }
+    tlv_free(&t);
+    printf("    %s%s\n", ok ? "" : "failed: ", detail ? detail : "");
+    r->res = xrealloc(r->res, sizeof(op_t) * (size_t)(r->nres + 1));
+    {
+        char *d = xasprintf("%s %s/%s: %s", act, st->front, st->host, detail ? detail : "");
+        r->res[r->nres++] = op_make("res", 3, nn, ok ? "ok" : "failed", d);
+        free(d);
+    }
+    if (!ok)
+        r->nodes_failed++;
+    free(status);
+    free(detail);
+    free(nn);
+    free(full);
+    return ok ? 0 : -1;
+}
+
+static int cmd_maint(const opts_t *o, const char *cluster, int on)
+{
+    store_t s;
+    int *idx = NULL, n, nops = 0, ns, rc = 0, timeout = 120, *lbs = NULL, nlb = 0;
+    op_t *ops = NULL;
+    lbstep_t *steps = NULL;
+    char *err = NULL;
+    apply_result_t r, ar;
+
+    if (o->args.n < 2)
+        die(on ? "usage: cnc maint NODES [--timeout T] [-i]" : "usage: cnc ready NODES [--timeout T] [-i]");
+    if (o->timeout && (timeout = parse_secs(o->timeout)) < 0)
+        die("--timeout %s: seconds, or a number with s, m or h", o->timeout);
+    store_open(&s, cluster, o->write);
+    n = pick_nodes(&s, o, &idx);
+    if (!n)
+        die("%s matches no node", o->args.v[1]);
+
+    /* the journal: cnc.state on each node */
+    for (int i = 0; i < n; i++) {
+        node_t *nd = &s.c.nodes[idx[i]];
+        char *key = xasprintf("%s[%d].cnc.state", nd->group, nd->index), *v = NULL, *orig = NULL;
+        int got = node_value(&s.c, nd, "cnc.state", &v, &orig, &err);
+        if (got < 0)
+            die("%s", err);
+        if (on && !(got == 0 && !strcmp(v, "maint")))
+            add_set(&s, key, "maint", 0, &ops, &nops);
+        else if (!on && got == 0 && !strcmp(v, "maint"))
+            add_rm(&s, key, 0, &ops, &nops);
+        else
+            printf("%s.%s[%d] %s is %s in maintenance\n", s.c.name, nd->group, nd->index, nd->host,
+                   on ? "already" : "not");
+        free(v);
+        free(orig);
+        free(key);
+    }
+    ns = lb_steps(&s.c, idx, n, &steps, &err);
+    if (ns < 0)
+        die("%s", err);
+    if (nops) {
+        opts_t o2 = *o;
+        char *msg = o->msg ? NULL : xasprintf("%s %s", on ? "maint" : "ready", o->args.v[1]);
+        if (msg)
+            o2.msg = msg;
+        rc = commit(&s, &o2, on ? "maint" : "ready", ops, nops);
+        free(msg);
+    }
+
+    if (!o->write) {
+        if (ns)
+            printf("\nwith -i, on the load balancers:\n");
+        for (int i = 0; i < ns; i++) {
+            node_t *b = &s.c.nodes[steps[i].lb];
+            uint8_t k[32];
+            int agent = agent_key(s.dir, b->group, b->index, k) == 0;
+            printf("  %s.%s[%d] %s: %s server %s of front[%s]%s\n", s.c.name, b->group, b->index, b->host,
+                   on ? "drain, then disable" : "enable, then wait for UP:", steps[i].host, steps[i].front,
+                   agent ? "" : " (no agent: config only)");
+        }
+        if (!ns)
+            printf("no load balancer front has %s behind it\n", n == 1 ? "this node" : "these nodes");
+        goto out;
+    }
+    for (int i = 0; i < nops; i++)
+        if (op_apply(&s.c, &ops[i], &err) < 0)
+            die("%s", err);
+
+    memset(&r, 0, sizeof r);
+    if (ns)
+        printf("\n%s on the load balancers:\n", on ? "draining" : "back in service");
+    /* maint: drain at runtime, then the config; ready: the config, then the runtime */
+    if (on)
+        for (int i = 0; i < ns; i++)
+            lb_runtime(&s, &steps[i], "drain", timeout, &r);
+    for (int i = 0; i < ns; i++) {
+        int seen = 0;
+        for (int k = 0; k < nlb; k++)
+            seen |= lbs[k] == steps[i].lb;
+        if (!seen) {
+            lbs = xrealloc(lbs, sizeof(int) * (size_t)(nlb + 1));
+            lbs[nlb++] = steps[i].lb;
+        }
+    }
+    if (nlb) {
+        apply_opts_t ao;
+        memset(&ao, 0, sizeof ao);
+        ao.store_dir = s.dir;
+        ao.write = 1;
+        ao.verbose = o->verbose;
+        ao.record = s.j.n;
+        ao.only = "front";
+        apply_nodes(&s.c, lbs, nlb, &ao, &ar);
+        /* after the runtime steps already in r */
+        r.res = xrealloc(r.res, sizeof(op_t) * (size_t)(r.nres + ar.nres + 1));
+        memcpy(r.res + r.nres, ar.res, sizeof(op_t) * (size_t)ar.nres);
+        r.nres += ar.nres;
+        r.nodes_changed += ar.nodes_changed;
+        r.nodes_failed += ar.nodes_failed;
+        free(ar.res);
+    }
+    if (!on)
+        for (int i = 0; i < ns; i++)
+            lb_runtime(&s, &steps[i], "ready", timeout, &r);
+    if (r.nres) {
+        char *msg = o->msg ? xstrdup(o->msg) : xasprintf("%s %s", on ? "maint" : "ready", o->args.v[1]);
+        int id = journal_append(s.journal_path, &s.j, author(), "apply", msg, r.res, r.nres, &err);
+        if (id < 0)
+            die("%s", err);
+        printf("\nwrote #%d: %d load balancer%s changed, %d step%s failed\n", id, r.nodes_changed,
+               r.nodes_changed == 1 ? "" : "s", r.nodes_failed, r.nodes_failed == 1 ? "" : "s");
+        free(msg);
+    }
+    if (r.nodes_failed)
+        rc = 1;
+    apply_result_free(&r);
+out:
+    for (int i = 0; i < ns; i++) {
+        free(steps[i].front);
+        free(steps[i].host);
+    }
+    free(steps);
+    free(lbs);
+    for (int i = 0; i < nops; i++)
+        op_free(&ops[i]);
+    free(ops);
+    free(idx);
+    store_close(&s);
+    return rc;
 }
 
 /* ---- agents ---- */
@@ -1483,18 +1741,18 @@ static const char *bash_completion =
     "_cnc() {\n"
     "    local cur=${COMP_WORDS[COMP_CWORD]} cmd=\"\" i\n"
     "    for ((i = 1; i < COMP_CWORD; i++)); do\n"
-    "        case ${COMP_WORDS[i]} in -c|-m|--cluster|--message|--domain|--role|--roles|--listen) ((i++)) ;;\n"
+    "        case ${COMP_WORDS[i]} in -c|-m|--cluster|--message|--domain|--role|--roles|--listen|--timeout) ((i++)) ;;\n"
     "            -*) ;; *) cmd=${COMP_WORDS[i]}; break ;; esac\n"
     "    done\n"
     "    if [[ -z $cmd ]]; then\n"
-    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status log show undo fsck complete enroll revoke agents serve' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready log show undo fsck complete enroll revoke agents serve' -- \"$cur\"))\n"
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
-    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen --timeout' -- \"$cur\"))\n"
     "        return ;; esac\n"
     "    case $cmd in\n"
-    "        set|rm|get|list|log|plan|apply|status|revoke|agents)\n"
+    "        set|rm|get|list|log|plan|apply|status|maint|ready|revoke|agents)\n"
     "            local IFS=$'\\n'\n"
     "            COMPREPLY=($(timeout 0.2 cnc complete \"$cur\" 2>/dev/null))\n"
     "            [[ ${#COMPREPLY[@]} -eq 1 && ${COMPREPLY[0]} == *[.[] ]] && compopt -o nospace ;;\n"
@@ -1582,6 +1840,8 @@ int main(int argc, char **argv)
             rc = cmd_apply(&o, cluster, 1);
         else if (!strcmp(cmd, "apply"))
             rc = cmd_apply(&o, cluster, 0);
+        else if (!strcmp(cmd, "maint") || !strcmp(cmd, "ready"))
+            rc = cmd_maint(&o, cluster, !strcmp(cmd, "maint"));
         else if (!strcmp(cmd, "status"))
             rc = cmd_status(&o, cluster);
         else if (!strcmp(cmd, "enroll"))

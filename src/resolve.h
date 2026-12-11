@@ -30,4 +30,7 @@ int addr_nodes(cluster_t *c, const addr_t *a, int **out, char **err);
 /* expand {{ @ADDR }} and a whole-value @ADDR */
 int expand_value(cluster_t *c, const char *value, char **out, char **err);
 
+/* adds front[NAME].server[HOST] for every node behind a load balancer front */
+int front_servers(cluster_t *c, kvlist_t *st, char **err);
+
 #endif
