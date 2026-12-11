@@ -5,11 +5,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+const char *prog_name = "cnc";
 
 void die(const char *fmt, ...)
 {
     va_list ap;
-    fputs("cnc: ", stderr);
+    fprintf(stderr, "%s: ", prog_name);
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
@@ -339,4 +344,96 @@ void segs_free(segs_t *s)
     free(s->end);
     s->start = s->end = NULL;
     s->n = 0;
+}
+
+/* ---- hex, files ---- */
+
+void hex_encode(const uint8_t *in, size_t n, char *out)
+{
+    static const char d[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[2 * i] = d[in[i] >> 4];
+        out[2 * i + 1] = d[in[i] & 15];
+    }
+    out[2 * n] = 0;
+}
+
+static int hexval(int c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    c = tolower(c);
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+
+int hex_decode(const char *in, uint8_t *out, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        int hi = hexval((unsigned char)in[2 * i]), lo;
+        if (hi < 0)
+            return -1;
+        lo = hexval((unsigned char)in[2 * i + 1]);
+        if (lo < 0)
+            return -1;
+        out[i] = (uint8_t)(hi << 4 | lo);
+    }
+    return in[2 * n] && !isspace((unsigned char)in[2 * n]) ? -1 : 0;
+}
+
+char *read_file(const char *path, size_t *len)
+{
+    FILE *f = fopen(path, "rb");
+    sb_t b = {0};
+    char buf[4096];
+    size_t n;
+
+    if (!f)
+        return NULL;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+        sb_addn(&b, buf, n);
+    fclose(f);
+    if (len)
+        *len = b.len;
+    return sb_take(&b);
+}
+
+int write_file_atomic(const char *path, const void *data, size_t len, int mode)
+{
+    char *tmp = xasprintf("%s.tmp%ld", path, (long)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode), e;
+    const char *p = data;
+
+    if (fd < 0) {
+        free(tmp);
+        return -1;
+    }
+    while (len) {
+        ssize_t w = write(fd, p, len);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            goto fail;
+        }
+        p += w;
+        len -= (size_t)w;
+    }
+    if (fsync(fd) < 0 || close(fd) < 0) {
+        fd = -1;
+        goto fail;
+    }
+    if (rename(tmp, path) < 0)
+        goto fail2;
+    free(tmp);
+    return 0;
+fail:
+    if (fd >= 0)
+        close(fd);
+fail2:
+    e = errno;
+    unlink(tmp);
+    free(tmp);
+    errno = e;
+    return -1;
 }

@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 #include <stdarg.h>
+#include <stdint.h>
 
 void *xmalloc(size_t n);
 void *xcalloc(size_t n, size_t m);
@@ -11,6 +12,7 @@ void *xrealloc(void *p, size_t n);
 char *xstrdup(const char *s);
 char *xstrndup(const char *s, size_t n);
 char *xasprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+extern const char *prog_name; /* "cnc" or "cncd", for messages */
 void die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
 
 /* growable string */
@@ -56,5 +58,13 @@ typedef struct {
 
 int split_path(const char *s, segs_t *out); /* -1 on unbalanced brackets */
 void segs_free(segs_t *s);
+
+/* lowercase hex; out has room for 2n+1 */
+void hex_encode(const uint8_t *in, size_t n, char *out);
+int hex_decode(const char *in, uint8_t *out, size_t n); /* exactly 2n hex digits, then end or space */
+
+char *read_file(const char *path, size_t *len); /* NUL-terminated; NULL with errno set */
+/* write to a temporary file, fsync, rename over path; -1 with errno set */
+int write_file_atomic(const char *path, const void *data, size_t len, int mode);
 
 #endif

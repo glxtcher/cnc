@@ -71,7 +71,7 @@ void journal_free(journal_t *j)
     memset(j, 0, sizeof *j);
 }
 
-static char *read_file(const char *path, int *missing)
+static char *read_journal(const char *path, int *missing)
 {
     FILE *f = fopen(path, "rb");
     sb_t b = {0};
@@ -126,7 +126,7 @@ static void hash_record(int id, const char *time, const char *author, const char
 int journal_load(const char *path, journal_t *j, char **err)
 {
     int missing;
-    char *data = read_file(path, &missing);
+    char *data = read_journal(path, &missing);
     char *p, *line_end;
     const char *prev = ZERO;
 

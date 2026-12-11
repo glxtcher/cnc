@@ -20,6 +20,8 @@ void cluster_free(cluster_t *c)
         free(c->nodes[i].group);
         free(c->nodes[i].host);
         strv_free(&c->nodes[i].roles);
+        strv_free(&c->nodes[i].fact_paths);
+        strv_free(&c->nodes[i].fact_values);
     }
     for (int i = 0; i < c->nsettings; i++) {
         free(c->settings[i].group);
@@ -77,7 +79,15 @@ node_t *add_node(cluster_t *c, const char *group, int index, const char *host, c
     n->index = index;
     n->host = xstrdup(host);
     n->roles = strv_copy(roles);
+    memset(&n->fact_paths, 0, sizeof n->fact_paths);
+    memset(&n->fact_values, 0, sizeof n->fact_values);
     return n;
+}
+
+const char *node_fact(const node_t *n, const char *path)
+{
+    int i = strv_find(&n->fact_paths, path);
+    return i < 0 ? NULL : n->fact_values.v[i];
 }
 
 int next_index(cluster_t *c, const char *group)

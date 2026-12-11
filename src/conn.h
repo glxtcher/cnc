@@ -12,17 +12,22 @@
  * A message longer than one frame is split; frames of one message are never
  * interleaved with another's, as sends are serialized per connection.
  * Bodies are TLV: u8 tag, u32 length, bytes (big-endian lengths).
+ *
+ * Blocking and non-blocking fds both work. On a non-blocking fd a libtp task
+ * waits in io_wait, which suspends it (see io.h).
  */
 #ifndef CNC_CONN_H
 #define CNC_CONN_H
 
 #include "noise.h"
+#include "../vendor/libtp/tp.h"
 
-#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #define CNC_PROLOGUE "cnc/1"
+#define CNC_PORT 7531
+#define CONN_HANDSHAKE_MS 10000 /* the prelude and handshake must finish within this */
 
 enum {
     MSG_HELLO = 1,   /* agent: version, last applied record, backends */
@@ -59,7 +64,8 @@ typedef struct {
     uint8_t peer[32];        /* the peer's static public key */
     noise_pattern_t pattern;
     uint32_t seq;
-    pthread_mutex_t send_lock;
+    int timeout_ms;          /* per wait on a non-blocking fd; -1 (after the handshake): none */
+    task_mutex send_lock;    /* holding it across a suspended wait is fine */
 } conn_t;
 
 /* looks up the psk for an enrollment token id; 0 found, -1 not */

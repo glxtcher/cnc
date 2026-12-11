@@ -1,13 +1,19 @@
 /* unit.c - unit tests for the parts that need no store on disk */
+#include "agents.h"
 #include "apply.h"
+#include "io.h"
 #include "journal.h"
 #include "resolve.h"
 #include "sha256.h"
 #include "util.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#include "../vendor/libtp/tp.h"
 
 static int fails, runs;
 
@@ -267,6 +273,110 @@ static void test_calc(void)
     free(err);
 }
 
+static void test_agents(void)
+{
+    uint8_t b[4] = {0x00, 0xab, 0x7f, 0xff}, back[4], id[8], psk[32], id2[8], psk2[32];
+    char h[9], tok[81];
+    cluster_t c;
+    node_t *n;
+    char *v = NULL, *o = NULL, *err = NULL;
+    strv_t r = {0};
+
+    hex_encode(b, 4, h);
+    CHECK_STR(h, "00ab7fff");
+    CHECK(hex_decode("00AB7fff", back, 4) == 0 && !memcmp(b, back, 4));
+    CHECK(hex_decode("00ab7f", back, 4) < 0);
+    CHECK(hex_decode("00ab7fffzz", back, 4) < 0);
+    CHECK(hex_decode("00ab7fff\n", back, 4) == 0);
+
+    for (int i = 0; i < 8; i++)
+        id[i] = (uint8_t)i;
+    for (int i = 0; i < 32; i++)
+        psk[i] = (uint8_t)(255 - i);
+    token_format(id, psk, tok);
+    CHECK(strlen(tok) == 80);
+    CHECK(token_parse(tok, id2, psk2) == 0 && !memcmp(id, id2, 8) && !memcmp(psk, psk2, 32));
+    tok[79] = 0;
+    CHECK(token_parse(tok, id2, psk2) < 0);
+
+    CHECK(fact_ok("hw.nic.ens19.mac", "52:54:00:12:34:56"));
+    CHECK(!fact_ok("hw.nic[x].mac", "1"));
+    CHECK(!fact_ok("Hw.ram", "1"));
+    CHECK(!fact_ok("hw..ram", "1"));
+    CHECK(!fact_ok("hw.ram", "@app[0].x"));
+    CHECK(!fact_ok("hw.ram", "{{ rm }}"));
+    CHECK(!fact_ok("hw.ram", "1\n2"));
+
+    /* a reported fact wins over a stored value, and shows where it came from */
+    cluster_init(&c, "prod");
+    add_group(&c, "app", &r);
+    n = add_node(&c, "app", 0, "app-1", &r);
+    put_setting(&c, LV_NODE, "app", NULL, 0, "hw.ram", "8G");
+    put_setting(&c, LV_GROUP, "app", NULL, 0, "x", "{{ @app[0].hw.ram }}");
+    strv_push(&n->fact_paths, xstrdup("hw.ram"));
+    strv_push(&n->fact_values, xstrdup("16G"));
+    CHECK(node_value(&c, n, "hw.ram", &v, &o, &err) == 0);
+    CHECK_STR(v, "16G");
+    CHECK_STR(o, "fact app[0]");
+    free(v);
+    free(o);
+    CHECK(node_value(&c, n, "x", &v, &o, &err) == 0);
+    CHECK_STR(v, "16G");
+    free(v);
+    free(o);
+    cluster_free(&c);
+}
+
+/* tasks wait on sockets without holding their worker */
+static int pipes[2];
+static void *waits_forever(void *a)
+{
+    (void)a;
+    return (void *)(long)io_wait(pipes[0], POLLIN, -1);
+}
+static void *times_out(void *a)
+{
+    int fds[2], r;
+    (void)a;
+    if (pipe(fds) < 0)
+        return (void *)-2L;
+    r = io_wait(fds[0], POLLIN, 100);
+    r = r < 0 && errno == ETIMEDOUT ? 1 : 0;
+    close(fds[0]);
+    close(fds[1]);
+    return (void *)(long)r;
+}
+static void *writes(void *a)
+{
+    (void)a;
+    task_sleep_ms(50);
+    return (void *)(long)write(pipes[1], "x", 1);
+}
+
+static void test_reactor(void)
+{
+    threadpool_config_t cfg = threadpool_config_default();
+    threadpool_t *pool;
+    task_t *w[8], *t, *wr;
+
+    cfg.nworkers = 1; /* one worker: a waiting task that held it would block everything */
+    CHECK(pipe(pipes) == 0);
+    CHECK(io_nonblock(pipes[0]) == 0);
+    CHECK(io_reactor_start() == 0);
+    pool = threadpool_create(&cfg);
+    for (int i = 0; i < 8; i++)
+        w[i] = task_run(pool, waits_forever, NULL, 0);
+    t = task_run(pool, times_out, NULL, 0);
+    CHECK((long)task_join(t) == 1);
+    wr = task_run(pool, writes, NULL, 0);
+    CHECK((long)task_join(wr) == 1);
+    for (int i = 0; i < 8; i++)
+        CHECK((long)task_join(w[i]) == 0); /* all eight saw the byte */
+    threadpool_destroy(pool);
+    close(pipes[0]);
+    close(pipes[1]);
+}
+
 int main(void)
 {
     test_sha256();
@@ -276,6 +386,8 @@ int main(void)
     test_addr();
     test_resolve();
     test_calc();
+    test_agents();
+    test_reactor();
     printf("unit: %d checks, %d failed\n", runs, fails);
     return fails ? 1 : 0;
 }

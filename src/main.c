@@ -1,7 +1,10 @@
 /* main.c - the cnc command line (controller side) */
+#include "agents.h"
 #include "apply.h"
+#include "conn.h"
 #include "journal.h"
 #include "resolve.h"
+#include "serve.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +13,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CNC_VERSION "0.1.0"
@@ -36,6 +40,13 @@ static const char *usage_text =
     "  undo ID [ADDR]                     a new change that takes back record ID (or part of it)\n"
     "  fsck                               check the journal's hash chain\n"
     "  complete WORD                      completion candidates for an address\n"
+    "\n"
+    "  enroll GROUP HOST [--role A,B]     add the node if it is new, and print the one-time\n"
+    "                                     'cncd enroll' line that binds its agent to it\n"
+    "  revoke NODE                        forget the node's agent key; it must enroll again\n"
+    "  agents [NODES]                     enrolled keys, last contact, number of facts\n"
+    "  serve [--listen ADDR]              serve agents (default :7531, or the port of the\n"
+    "                                     cluster setting cnc.controller)\n"
     "  --bash-completion                  print the bash completion script\n"
     "\n"
     "Environment: CNC_HOME (default /var/lib/cnc), CNC_CLUSTER, CNC_USER.\n";
@@ -53,6 +64,7 @@ typedef struct {
     const char *domain;
     const char *roles;
     const char *cluster;
+    const char *listen;
     strv_t args;    /* positional arguments, not owned */
 } opts_t;
 
@@ -79,6 +91,8 @@ static void parse_opts(int argc, char **argv, opts_t *o)
             o->domain = argv[++i];
         else if ((!strcmp(a, "--roles") || !strcmp(a, "--role")) && i + 1 < argc)
             o->roles = argv[++i];
+        else if (!strcmp(a, "--listen") && i + 1 < argc)
+            o->listen = argv[++i];
         else if ((!strcmp(a, "-c") || !strcmp(a, "--cluster")) && i + 1 < argc)
             o->cluster = argv[++i];
         else if (!strcmp(a, "--"))
@@ -165,6 +179,7 @@ static void store_open(store_t *s, const char *name, int lock)
     cluster_init(&s->c, name);
     if (journal_replay(&s->j, &s->c, &err) < 0)
         die("%s", err);
+    facts_attach(&s->c, s->dir);
 }
 
 static void store_close(store_t *s)
@@ -251,6 +266,7 @@ static int commit(store_t *s, const opts_t *o, const char *kind, op_t *ops, int 
     cluster_init(&after, s->c.name);
     if (journal_replay(&s->j, &after, &err) < 0)
         die("%s", err);
+    facts_attach(&after, s->dir);
     for (int i = 0; i < nops; i++)
         if (op_apply(&after, &ops[i], &err) < 0)
             die("%s", err);
@@ -417,23 +433,13 @@ static int cmd_group(const opts_t *o, const char *cluster)
     return rc;
 }
 
-static int cmd_node(const opts_t *o, const char *cluster)
+/* the op that adds HOST to group g, after checking it */
+static op_t node_add_op(store_t *s, const opts_t *o, group_t *g, const char *host)
 {
-    store_t s;
-    op_t op;
-    int rc;
     char idx[16];
-    group_t *g;
-
-    if (o->args.n < 4 || strcmp(o->args.v[1], "add"))
-        die("usage: cnc node add GROUP HOST [--role A,B]");
-    store_open(&s, cluster, o->write);
-    g = find_group(&s.c, o->args.v[2]);
-    if (!g)
-        die("no group %s", o->args.v[2]);
-    for (int i = 0; i < s.c.nnodes; i++)
-        if (!strcmp(s.c.nodes[i].host, o->args.v[3]))
-            die("host %s is already %s[%d]", o->args.v[3], s.c.nodes[i].group, s.c.nodes[i].index);
+    for (int i = 0; i < s->c.nnodes; i++)
+        if (!strcmp(s->c.nodes[i].host, host))
+            die("host %s is already %s[%d]", host, s->c.nodes[i].group, s->c.nodes[i].index);
     if (o->roles) {
         strv_t r = strv_split(o->roles, ',');
         for (int i = 0; i < r.n; i++)
@@ -442,10 +448,26 @@ static int cmd_node(const opts_t *o, const char *cluster)
                     g->roles.n ? strv_join(&g->roles, ", ") : "none");
         strv_free(&r);
     }
-    if (is_int(o->args.v[3]) || strv_find(&g->roles, o->args.v[3]) >= 0)
-        die("host name %s would read as an index or a role", o->args.v[3]);
-    snprintf(idx, sizeof idx, "%d", next_index(&s.c, g->name));
-    op = op_make("node", 4, g->name, idx, o->args.v[3], o->roles ? o->roles : "");
+    if (is_int(host) || strv_find(&g->roles, host) >= 0)
+        die("host name %s would read as an index or a role", host);
+    snprintf(idx, sizeof idx, "%d", next_index(&s->c, g->name));
+    return op_make("node", 4, g->name, idx, host, o->roles ? o->roles : "");
+}
+
+static int cmd_node(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    op_t op;
+    int rc;
+    group_t *g;
+
+    if (o->args.n < 4 || strcmp(o->args.v[1], "add"))
+        die("usage: cnc node add GROUP HOST [--role A,B]");
+    store_open(&s, cluster, o->write);
+    g = find_group(&s.c, o->args.v[2]);
+    if (!g)
+        die("no group %s", o->args.v[2]);
+    op = node_add_op(&s, o, g, o->args.v[3]);
     rc = commit(&s, o, "changeset", &op, 1);
     op_free(&op);
     store_close(&s);
@@ -648,6 +670,7 @@ static int cmd_batch(const opts_t *o, const char *cluster)
         char *e = NULL;
         if (journal_replay(&s.j, &s.c, &e) < 0)
             die("%s", e);
+        facts_attach(&s.c, s.dir);
     }
     rc = commit(&s, o, "changeset", ops, nops);
     for (int i = 0; i < nops; i++)
@@ -1129,6 +1152,192 @@ static int cmd_status(const opts_t *o, const char *cluster)
     return 0;
 }
 
+/* ---- agents ---- */
+
+/* where agents reach the controller: the cluster setting cnc.controller, else this host */
+static char *controller_addr(store_t *s)
+{
+    char *v = NULL, *orig = NULL, *err = NULL, host[256];
+    if (level_value(&s->c, NULL, "cnc.controller", &v, &orig, &err) == 0) {
+        free(orig);
+        return v;
+    }
+    free(err);
+    if (gethostname(host, sizeof host) < 0)
+        snprintf(host, sizeof host, "localhost");
+    host[sizeof host - 1] = 0;
+    return xasprintf("%s:%d", host, CNC_PORT);
+}
+
+static int cmd_enroll(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    group_t *g;
+    node_t *nd = NULL;
+    const char *host;
+    char *err = NULL, *addr, tok[81];
+    uint8_t priv[32], pub[32], id[8], psk[32], old[32];
+    int index, ttl = TOKEN_TTL;
+    const char *e = getenv("CNC_TOKEN_TTL");
+
+    if (o->args.n < 3)
+        die("usage: cnc enroll GROUP HOST [--role A,B] [-i]");
+    store_open(&s, cluster, o->write);
+    g = find_group(&s.c, o->args.v[1]);
+    host = o->args.v[2];
+    if (!g)
+        die("no group %s", o->args.v[1]);
+    for (int i = 0; i < s.c.nnodes; i++)
+        if (!strcmp(s.c.nodes[i].host, host)) {
+            nd = &s.c.nodes[i];
+            if (strcmp(nd->group, g->name))
+                die("host %s is %s[%d], not in group %s", host, nd->group, nd->index, g->name);
+        }
+    if (nd) {
+        index = nd->index;
+        printf("%s.%s[%d] %s is already a node\n", s.c.name, nd->group, nd->index, nd->host);
+        if (agent_key(s.dir, nd->group, nd->index, old) == 0)
+            printf("its agent is enrolled; enrolling again replaces that key (new hardware, reinstall)\n");
+        if (!o->write) {
+            printf("\ndry run: add -i to make a one-time enrollment token\n");
+            store_close(&s);
+            return 0;
+        }
+    } else {
+        op_t op = node_add_op(&s, o, g, host);
+        index = atoi(op.f[1]);
+        commit(&s, o, "changeset", &op, 1);
+        op_free(&op);
+        if (!o->write) {
+            printf("with -i, also a one-time enrollment token for it\n");
+            store_close(&s);
+            return 0;
+        }
+    }
+    if (e && is_int(e) && atoi(e) > 0)
+        ttl = atoi(e);
+    if (controller_key(s.dir, priv, pub, 1, &err) < 0 ||
+        token_create(s.dir, g->name, index, ttl, id, psk, &err) < 0)
+        die("%s", err);
+    token_format(id, psk, tok);
+    addr = controller_addr(&s);
+    printf("\non %s, as root, within %d minute%s (the token works once):\n\n  cncd enroll %s %s\n", host,
+           (ttl + 59) / 60, (ttl + 59) / 60 == 1 ? "" : "s", addr, tok);
+    memset(tok, 0, sizeof tok);
+    memset(psk, 0, sizeof psk);
+    memset(priv, 0, sizeof priv);
+    free(addr);
+    store_close(&s);
+    return 0;
+}
+
+static node_t *one_node(store_t *s, const char *spec)
+{
+    addr_t a;
+    int *idx = NULL, n;
+    char *err = NULL;
+    node_t *nd;
+    if (addr_parse(&s->c, spec, &a, &err) < 0)
+        die("%s", err);
+    n = addr_nodes(&s->c, &a, &idx, &err);
+    if (n < 0)
+        die("%s", err);
+    if (n != 1 || *a.path)
+        die("%s: name one node, like app[2] or app[host1]", spec);
+    nd = &s->c.nodes[idx[0]];
+    addr_free(&a);
+    free(idx);
+    return nd;
+}
+
+static int cmd_revoke(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    node_t *nd;
+    uint8_t k[32];
+    char kh[65], *name, *detail, *path;
+    op_t op;
+    int rc;
+
+    if (o->args.n < 2)
+        die("usage: cnc revoke NODE [-i]");
+    store_open(&s, cluster, o->write);
+    nd = one_node(&s, o->args.v[1]);
+    if (agent_key(s.dir, nd->group, nd->index, k) < 0)
+        die("%s[%d] has no enrolled agent", nd->group, nd->index);
+    hex_encode(k, 32, kh);
+    name = xasprintf("%s[%d]", nd->group, nd->index);
+    detail = xasprintf("key %.16s", kh);
+    op = op_make("res", 3, name, "revoked", detail);
+    rc = commit(&s, o, "revoke", &op, 1);
+    if (o->write) {
+        path = agent_file(s.dir, nd->group, nd->index, "pub");
+        if (unlink(path) < 0)
+            die("cannot remove %s: %s", path, strerror(errno));
+        free(path);
+    }
+    op_free(&op);
+    free(name);
+    free(detail);
+    store_close(&s);
+    return rc;
+}
+
+static int cmd_agents(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    int *idx = NULL, n;
+
+    store_open(&s, cluster, 0);
+    n = pick_nodes(&s, o, &idx);
+    printf("%-24s %-14s %-17s %-34s %s\n", "NODE", "HOST", "KEY", "LAST CONTACT", "FACTS");
+    for (int i = 0; i < n; i++) {
+        node_t *nd = &s.c.nodes[idx[i]];
+        uint8_t k[32];
+        char kh[65] = "-", when[96] = "never", *name, *sp, *seen;
+        if (agent_key(s.dir, nd->group, nd->index, k) == 0) {
+            hex_encode(k, 32, kh);
+            kh[16] = 0;
+        }
+        sp = agent_file(s.dir, nd->group, nd->index, "seen");
+        seen = read_file(sp, NULL);
+        if (seen) {
+            time_t t = (time_t)strtol(seen, NULL, 10);
+            struct tm tm;
+            char ts[32], *from = strchr(seen, ' ');
+            localtime_r(&t, &tm);
+            strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", &tm);
+            snprintf(when, sizeof when, "%s %s", ts, from ? trim(from) : "");
+        }
+        name = xasprintf("%s.%s[%d]", s.c.name, nd->group, nd->index);
+        printf("%-24s %-14s %-17s %-34s %d\n", name, nd->host, kh, when, nd->fact_paths.n);
+        free(name);
+        free(seen);
+        free(sp);
+    }
+    free(idx);
+    store_close(&s);
+    return 0;
+}
+
+static int cmd_serve(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    char *listen = NULL, *name, *dir;
+    store_open(&s, cluster, 0);
+    if (o->listen) {
+        listen = xstrdup(o->listen);
+    } else {
+        char *a = controller_addr(&s), *colon = strrchr(a, ':');
+        listen = colon && colon[1] != ']' ? xasprintf(":%s", colon + 1) : xasprintf(":%d", CNC_PORT);
+        free(a);
+    }
+    name = xstrdup(s.c.name);
+    dir = xstrdup(s.dir);
+    store_close(&s);
+    return serve_main(dir, name, listen, "cnc " CNC_VERSION);
+}
+
 /* ---- shell completion ---- */
 
 static void cand_add(strv_t *out, const char *word, const char *full)
@@ -1260,18 +1469,18 @@ static const char *bash_completion =
     "_cnc() {\n"
     "    local cur=${COMP_WORDS[COMP_CWORD]} cmd=\"\" i\n"
     "    for ((i = 1; i < COMP_CWORD; i++)); do\n"
-    "        case ${COMP_WORDS[i]} in -c|-m|--cluster|--message|--domain|--role|--roles) ((i++)) ;;\n"
+    "        case ${COMP_WORDS[i]} in -c|-m|--cluster|--message|--domain|--role|--roles|--listen) ((i++)) ;;\n"
     "            -*) ;; *) cmd=${COMP_WORDS[i]}; break ;; esac\n"
     "    done\n"
     "    if [[ -z $cmd ]]; then\n"
-    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status log show undo fsck complete' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status log show undo fsck complete enroll revoke agents serve' -- \"$cur\"))\n"
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
-    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen' -- \"$cur\"))\n"
     "        return ;; esac\n"
     "    case $cmd in\n"
-    "        set|rm|get|list|log|plan|apply|status)\n"
+    "        set|rm|get|list|log|plan|apply|status|revoke|agents)\n"
     "            local IFS=$'\\n'\n"
     "            COMPREPLY=($(timeout 0.2 cnc complete \"$cur\" 2>/dev/null))\n"
     "            [[ ${#COMPREPLY[@]} -eq 1 && ${COMPREPLY[0]} == *[.[] ]] && compopt -o nospace ;;\n"
@@ -1341,6 +1550,14 @@ int main(int argc, char **argv)
             rc = cmd_apply(&o, cluster, 0);
         else if (!strcmp(cmd, "status"))
             rc = cmd_status(&o, cluster);
+        else if (!strcmp(cmd, "enroll"))
+            rc = cmd_enroll(&o, cluster);
+        else if (!strcmp(cmd, "revoke"))
+            rc = cmd_revoke(&o, cluster);
+        else if (!strcmp(cmd, "agents"))
+            rc = cmd_agents(&o, cluster);
+        else if (!strcmp(cmd, "serve"))
+            rc = cmd_serve(&o, cluster);
         else
             die("unknown command '%s' (see cnc --help)", cmd);
     }
