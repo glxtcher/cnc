@@ -222,14 +222,16 @@ set cache.varnish.backend[app].host {{ @app[master].net.vpc.addr }}
 set cache[0].hw.ram 16G
 set cache.redis.maxmemory {{ hw.ram / 4 }}
 set app.pkg[nginx].version 1.26
+set app.users[deploy].uid 1001
 EOF
     l batch "$CNC_HOME/lab.cnc" -i >/dev/null || bad "lab batch"
-    contains "status before" "never      7 settings" l status app[0]
+    contains "status before" "never      8 settings" l status app[0]
     contains "plan shows confctl lines" "set 'http.server[example.com].listen' '80'" l plan
     [ -d "$sim" ] && bad "plan wrote files"
     out=$(l apply -i 2>&1)
     case $out in *"wrote #"*"3 nodes changed, 0 failed"*) ok ;; *) bad "apply"; echo "$out" >&2 ;; esac
-    case $out in *"pkg has no module yet; not applied"*) ok ;; *) bad "unknown layer reported"; echo "$out" >&2 ;; esac
+    case $out in *"users has no module yet; not applied"*) ok ;; *) bad "unknown layer reported"; echo "$out" >&2 ;; esac
+    contains "pkg on a simulated node" "pkg install nginx 1.26" cat "$sim/app.0/.cnc-actions"
     expect "hostname file" "app-1" cat "$sim/app.0/etc/hostname"
     expect "nginx via confctl" "worker_processes 4;
 http {
@@ -277,6 +279,42 @@ vm.swappiness = 10" cat "$sim/app.1/etc/sysctl.d/90-cnc.conf"
     contains "failed layer stays pending" "settings" l status app[0]
     l set cache[0].hw.ram '{{ rm }}' -i >/dev/null
     contains "plan names the missing fact" "hw.ram is not known on this node (the agent reports it)" l plan cache
+
+    # services and the firewall
+    l set app.svc[nginx].state running -i >/dev/null
+    l set app.svc[nginx].enabled yes -i >/dev/null
+    l set app.fw.policy drop -i >/dev/null
+    l set app.fw.allow[http] 80/tcp -i >/dev/null
+    l set app[1].fw.allow[ssh] '22/tcp from 10.0.0.0/16,fd00::/8' -i >/dev/null
+    l set app[1].fw.deny[smtp] 25/tcp -i >/dev/null
+    out=$(l plan app[1] 2>&1)
+    case $out in *"svc enable nginx"*"svc start nginx"*) ok ;; *) bad "svc plan"; echo "$out" >&2 ;; esac
+    l apply app[1] -i >/dev/null 2>&1
+    expect "nft file" "# written by cnc; change it with cnc
+table inet cnc
+delete table inet cnc
+table inet cnc {
+    chain input {
+        type filter hook input priority 0; policy drop;
+        ct state established,related accept
+        iif lo accept
+        tcp dport 25 drop comment \"smtp\"
+        tcp dport 80 accept comment \"http\"
+        ip saddr { 10.0.0.0/16 } tcp dport 22 accept comment \"ssh\"
+        ip6 saddr { fd00::/8 } tcp dport 22 accept comment \"ssh\"
+    }
+}" cat "$sim/app.1/etc/nftables.d/cnc.nft"
+    contains "svc and nft actions" "svc start nginx" cat "$sim/app.1/.cnc-actions"
+    contains "nft action" "nft /etc/nftables.d/cnc.nft" cat "$sim/app.1/.cnc-actions"
+    l set app.svc[nginx].state stopped -i >/dev/null
+    contains "only what changed" "svc stop nginx" l plan app[1]
+    case $(l plan app[1]) in *"svc enable"*) bad "unchanged svc planned again" ;; *) ok ;; esac
+    l set app[1].fw.allow[bad] 'eighty/tcp' -i >/dev/null
+    contains "bad fw rule" "PORT[-PORT]/tcp|udp" l plan app[1]
+    l rm app[1].fw.allow[bad] -i >/dev/null
+    l set app.svc[nginx].state sleeping -i >/dev/null
+    contains "bad svc state" "running or stopped" l plan app[1]
+    l set app.svc[nginx].state stopped -i >/dev/null
 
     # a load balancer front: one server line per node behind it, disabled in maintenance
     l group add lb -i >/dev/null
@@ -476,8 +514,21 @@ EOF
     tok=$(printf '%s\n' "$out" | awk '$1 == "cncd" && $2 == "enroll" {print $4}')
     a() { CNCD_HOME=$CNC_HOME/agent1 CNCD_ROOT=$node CNCD_SYSTEMCTL=$CNC_HOME/systemctl "$CNCD" "$@"; }
     a enroll "$ctl" "$tok" >/dev/null || bad "enroll db[0]"
+    cat > "$CNC_HOME/pkg" <<EOF
+#!/bin/sh
+echo "\$*" >> "$CNC_HOME/pkg.log"
+[ -f "$CNC_HOME/pkg-fails" ] && { echo "E: Unable to locate package \$2"; exit 100; }
+exit 0
+EOF
+    cat > "$CNC_HOME/nft" <<EOF
+#!/bin/sh
+echo "\$*" >> "$CNC_HOME/nft.log"
+exit 0
+EOF
+    chmod +x "$CNC_HOME/pkg" "$CNC_HOME/nft"
     CNCD_HOME=$CNC_HOME/agent1 CNCD_ROOT=$node CNCD_SYSTEMCTL=$CNC_HOME/systemctl \
-        CNCD_HAPROXY_SOCK=$CNC_HOME/haproxy.sock "$CNCD" run 2>"$CNC_HOME/agent1.log" &
+        CNCD_HAPROXY_SOCK=$CNC_HOME/haproxy.sock CNCD_PKG=$CNC_HOME/pkg CNCD_NFT=$CNC_HOME/nft \
+        "$CNCD" run 2>"$CNC_HOME/agent1.log" &
     agent=$!
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
         f agents db | grep -q ' yes ' && break
@@ -524,6 +575,25 @@ EOF
   /etc/nginx/nginx.conf                    1.0.1
   /etc/sysctl.d/90-cnc.conf                1.0.0" sh -c "\"$CNC\" -c farm versions db | cut -c1-49 | sed 's/ *$//'"
     contains "drift kept" "# changed meanwhile" cat "$node/etc/nginx/nginx.conf"
+
+    # packages, services and the firewall through the agent
+    f set db.pkg[haproxy].version 2.8 -i >/dev/null
+    f set db.svc[haproxy].enabled yes -i >/dev/null
+    f set db.fw.allow[web] 80/tcp -i >/dev/null
+    out=$(f apply db -i 2>&1)
+    case $out in *"node: wrote /etc/nftables.d/cnc.nft"*"node: pkg install haproxy 2.8"*"node: nft /etc/nftables.d/cnc.nft"*"node: svc enable haproxy"*"0 failed"*) ok ;;
+        *) bad "pkg, svc and fw through the agent"; echo "$out" >&2 ;; esac
+    expect "pkg command" "install haproxy 2.8" cat "$CNC_HOME/pkg.log"
+    expect "nft loaded" "-f $node/etc/nftables.d/cnc.nft" cat "$CNC_HOME/nft.log"
+    contains "svc via systemctl" "enable haproxy" cat "$CNC_HOME/systemctl.log"
+    touch "$CNC_HOME/pkg-fails"
+    f set db.pkg[haproxy].version 2.9 -i >/dev/null
+    f set db.fw.allow[web] 8080/tcp -i >/dev/null
+    contains "failed install" "pkg install haproxy 2.9 failed: E: Unable to locate package haproxy" f apply db -i
+    contains "failed install puts files back" "tcp dport 80 accept" cat "$node/etc/nftables.d/cnc.nft"
+    rm -f "$CNC_HOME/pkg-fails"
+    f set db.pkg[haproxy].version 2.8 -i >/dev/null
+    f set db.fw.allow[web] 80/tcp -i >/dev/null
 
     # maintenance through the agent: drained at runtime, then disabled in the config
     f node add web web-2 -i >/dev/null
