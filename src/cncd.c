@@ -27,12 +27,14 @@
 #include "io.h"
 #include "gz.h"
 #include "logread.h"
+#include "logwire.h"
 #include "sha256.h"
 #include "util.h"
 #include "../vendor/monocypher/monocypher.h"
 
 #include <dirent.h>
 #include <glob.h>
+#include <regex.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1038,6 +1040,226 @@ static int cmd_enroll(int argc, char **argv)
     return 0;
 }
 
+/* ---- logs the controller pulls ----
+ *
+ * The answer to a LOGQ is a second connection, to the port the controller
+ * named, on the host this agent reaches it at. It is opened and the token
+ * handed over before the answer, so a closed port shows as an error to the
+ * one who asked; the records then come from a child process, and this loop
+ * goes on answering the controller.
+ */
+
+static char *with_port(const char *addr, uint32_t port)
+{
+    char *s = xstrdup(addr), *r;
+    if (s[0] == '[') {
+        char *rb = strchr(s, ']');
+        if (rb)
+            rb[1] = 0;
+        r = xasprintf("%s:%u", s, port);
+    } else {
+        char *colon = strchr(s, ':');
+        if (colon && strchr(colon + 1, ':')) /* a bare IPv6 address */
+            r = xasprintf("[%s]:%u", s, port);
+        else {
+            if (colon)
+                *colon = 0;
+            r = xasprintf("%s:%u", s, port);
+        }
+    }
+    free(s);
+    return r;
+}
+
+/* the text with every match of re put as *** */
+static void redact_into(const regex_t *re, const char *text, size_t len, sb_t *out)
+{
+    char *s = xstrndup(text, len);
+    const char *p = s;
+    regmatch_t m;
+    out->len = 0;
+    while (*p && regexec(re, p, 1, &m, p == s ? 0 : REG_NOTBOL) == 0) {
+        sb_addn(out, p, (size_t)m.rm_so);
+        if (m.rm_eo > m.rm_so) {
+            sb_add(out, "***");
+            p += m.rm_eo;
+        } else { /* an empty match: step over one character */
+            sb_addc(out, p[m.rm_so]);
+            p += m.rm_so + 1;
+        }
+    }
+    sb_add(out, p);
+    free(s);
+}
+
+typedef struct {
+    conn_t *c;
+    uint32_t stream;
+    logblock_t b;
+    regex_t re;
+    int has_re, failed;
+    sb_t tmp;
+} pull_t;
+
+static int pull_flush(pull_t *p)
+{
+    tlv_t t = {0};
+    if (!p->b.n)
+        return 0;
+    logblock_take(&p->b, &t);
+    if (conn_send(p->c, MSG_LOGBLOCK, p->stream, t.buf, t.len) < 0)
+        p->failed = 1;
+    tlv_free(&t);
+    return p->failed;
+}
+
+static int pull_rec(void *ctx, const logrec_t *r)
+{
+    pull_t *p = ctx;
+    logrec_t x = *r;
+    if (p->has_re) {
+        redact_into(&p->re, r->text, r->len, &p->tmp);
+        x.text = p->tmp.s;
+        x.len = p->tmp.len;
+    }
+    logblock_add(&p->b, &x);
+    return p->b.raw.len >= LOGBLOCK_RAW ? pull_flush(p) : 0;
+}
+
+/* in the child: every source in turn, then the connection closes */
+static void stream_logs(conn_t *lc, const logq_t *q)
+{
+    for (int i = 0; i < q->nsrc && lc->fd >= 0; i++) {
+        const logsrc_t *s = &q->src[i];
+        pull_t p = {0};
+        logquery_t lq = {0};
+        logfmt_t fmt = LF_AUTO;
+        logfile_t *files = NULL;
+        char *target, *err = NULL, num[32];
+        long n = -1;
+        int nf = 0;
+        tlv_t t = {0};
+
+        p.c = lc;
+        p.stream = (uint32_t)i;
+        target = s->journal ? xasprintf("journal:%s", s->journal) : xasprintf("%s%s", node_root(), s->path);
+        if (s->path && (s->path[0] != '/' || strstr(s->path, "/../")))
+            err = xasprintf("%s: not a plain absolute path", s->path);
+        else if (s->redact && regcomp(&p.re, s->redact, REG_EXTENDED) != 0)
+            err = xasprintf("redact pattern %s does not compile", s->redact);
+        else {
+            p.has_re = s->redact != NULL;
+            lq.format = s->format;
+            lq.tz = s->tz;
+            lq.since = q->since;
+            lq.until = q->until;
+            lq.min_level = q->min_level;
+            lq.grep = q->grep;
+            n = log_scan(target, &lq, pull_rec, &p, &fmt, &err);
+            if (n >= 0) {
+                pull_flush(&p);
+                if (s->path && (nf = logfiles_find(target, &files, &err)) < 0)
+                    nf = 0;
+            }
+        }
+        if (p.failed)
+            break;
+        snprintf(num, sizeof num, "%ld", n < 0 ? 0 : n);
+        tlv_add_str(&t, 1, num);
+        tlv_add_str(&t, 2, logfmt_name(fmt));
+        if (err)
+            tlv_add_str(&t, 3, err);
+        for (int k = 0; k < nf; k++)
+            tlv_add_str(&t, 4, files[k].path + strlen(node_root()));
+        if (conn_send(lc, MSG_LOGEND, (uint32_t)i, t.buf, t.len) < 0)
+            p.failed = 1;
+        tlv_free(&t);
+        if (nf > 0)
+            logfiles_free(files, nf);
+        if (p.has_re)
+            regfree(&p.re);
+        logblock_free(&p.b);
+        sb_free(&p.tmp);
+        free(target);
+        free(err);
+        if (p.failed)
+            break;
+    }
+    conn_close(lc);
+}
+
+static void handle_logq(conn_t *c, controller_t *ctl, msg_t *m)
+{
+    logq_t q;
+    conn_t lc;
+    tlv_t t = {0};
+    char *err = NULL, *addr = NULL, num[32];
+    uint8_t priv[32], pub[32];
+    struct timespec ts;
+    pid_t pid;
+    int fd;
+
+    if (logq_decode(m->body, m->len, &q, &err) < 0)
+        goto fail;
+    addr = with_port(ctl->addr, q.port);
+    fd = dial(addr, &err);
+    if (fd < 0) {
+        char *e = xasprintf("%s (is the controller's analyse.ports range open to this node?)", err);
+        free(err);
+        err = e;
+        goto fail;
+    }
+    agent_keypair(priv, pub, 0);
+    if (conn_connect(&lc, fd, NOISE_IK, priv, ctl->key, NULL, NULL) < 0) {
+        crypto_wipe(priv, sizeof priv);
+        close(fd);
+        err = xasprintf("handshake on %s failed", addr);
+        goto fail;
+    }
+    crypto_wipe(priv, sizeof priv);
+    tlv_add(&t, 1, q.token, LOG_TOKEN);
+    if (conn_send(&lc, MSG_HELLO, 0, t.buf, t.len) < 0) {
+        conn_close(&lc);
+        err = xasprintf("%s closed the connection", addr);
+        goto fail;
+    }
+    t.len = 0;
+    fflush(NULL);
+    pid = fork();
+    if (pid == 0) {
+        /* a grandchild, so that nothing waits for it; it does not keep the controller connection */
+        close(c->fd);
+        if (fork() == 0) {
+            stream_logs(&lc, &q);
+            _exit(0);
+        }
+        _exit(0);
+    }
+    if (pid < 0) {
+        conn_close(&lc);
+        err = xasprintf("cannot start reading: %s", strerror(errno));
+        goto fail;
+    }
+    waitpid(pid, NULL, 0);
+    conn_close(&lc);
+    clock_gettime(CLOCK_REALTIME, &ts);
+    snprintf(num, sizeof num, "%lld", (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+    tlv_add_str(&t, 1, num);
+    conn_send(c, MSG_VALUE, m->stream, t.buf, t.len);
+    tlv_free(&t);
+    logq_free(&q);
+    free(addr);
+    return;
+fail:
+    t.len = 0;
+    tlv_add_str(&t, 1, err);
+    conn_send(c, MSG_ERROR, m->stream, t.buf, t.len);
+    tlv_free(&t);
+    logq_free(&q);
+    free(addr);
+    free(err);
+}
+
 /* one connection: hello, facts; then answer until it drops. 0 ok, -1 failed */
 static int session(controller_t *ctl, int once, char **err)
 {
@@ -1089,6 +1311,8 @@ static int session(controller_t *ctl, int once, char **err)
             handle_apply(&c, &m);
         } else if (m.type == MSG_STEP) {
             handle_step(&c, &m);
+        } else if (m.type == MSG_LOGQ) {
+            handle_logq(&c, ctl, &m);
         } else {
             t.len = 0;
             tlv_add_str(&t, 1, "this agent does not handle that message yet");

@@ -114,6 +114,10 @@ int logfiles_find(const char *pattern, logfile_t **out, char **err)
         DIR *d = opendir(dir);
         struct dirent *e;
         if (!d) {
+            if (errno == ENOENT) { /* no directory: no files yet, as with no file */
+                free(dir);
+                return 0;
+            }
             *err = xasprintf("%s: %s", dir, strerror(errno));
             free(dir);
             return -1;

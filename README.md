@@ -320,6 +320,25 @@ cncd logs parse journal:mysql --grep deadlock -o json
 - **Records.** A line without a timestamp, such as a stack trace, belongs to the record before it (up to 64 KiB). The level comes from the line (`ERROR`, `[warn]`, `WARNING:`), from the status code of an access log, or from the journal's priority. Each record carries its file, its byte offset and its sequence number in the source, which later make pulls resumable.
 - **journald.** `journal:UNIT` reads the journal through libsystemd, loaded at run time: nodes without it still run cncd and only lose journal sources.
 
+### Pulling logs
+
+`cnc analyse fetch` asks the agents for their records and prints them merged, ordered by time, then host, then service, then the order each source wrote them in:
+
+```sh
+cnc analyse fetch app --since 2h --level warn          # every source of the app nodes
+cnc analyse fetch app[1] --source nginx-access,php-fpm --since 2026-12-11T04:00 --until 30m
+cnc analyse fetch --grep 'deadlock|timeout' -o json    # ms, node, host, service, source, level, text, file, offset, seq
+cnc analyse fetch db -v                                # also how many records each source gave
+```
+
+`--since` and `--until` take a time (`2026-12-11T04:00`, local unless it has a zone, or epoch seconds or milliseconds) or how long ago (`90s`, `15m`, `2h`, `3d`). Filters run on the node, so only matching records travel.
+
+- **A port per pull.** The `cnc analyse` process binds a random free port from `analyse.ports` (default `7600-7699`, `0` for any) and asks each node through `cnc serve` to connect back to it. The agent connects to the host it already reaches the controller at, with the same Noise_IK keys as its own connection. A connection is only taken from the key of a node that was asked, with the 32-byte token made for that node, and each token works once. The port closes when every node is done. Records never pass through `cnc serve`, and its connections to the agents stay free for applies and steps.
+- **Firewalls.** Nodes must be able to reach the controller on `analyse.ports`. When one cannot, it says so at once: `cannot connect to ctl:7642 (is the controller's analyse.ports range open to this node?)`.
+- **On the wire.** Records go in blocks of up to 256 KiB, delta-encoded and deflated (about a quarter of their size for typical log lines), each block readable on its own. `redact` patterns are applied on the node, before a record leaves it.
+- **Clocks.** Each node reports its clock as it answers. A node whose clock is more than a second off is named after the records, and its times are left as it wrote them.
+- **Failures.** A node that is offline, not enrolled, or whose connection breaks is named on stderr with the reason; the others' records are still printed, and the exit status is 1.
+
 ## Output
 
 `cnc log` prints one line per change, newest first, in local time, and always

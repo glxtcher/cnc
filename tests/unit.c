@@ -5,6 +5,7 @@
 #include "journal.h"
 #include "gz.h"
 #include "logparse.h"
+#include "logwire.h"
 #include "resolve.h"
 #include "sha256.h"
 #include "util.h"
@@ -509,6 +510,130 @@ static void test_logparse(void)
     CHECK(crc32_update(0, "123456789", 9) == 0xCBF43926u);
 }
 
+static int collect_rec(void *ctx, const logrec_t *r)
+{
+    logrec_t *out = ctx;
+    int i = 0;
+    while (out[i].text)
+        i++;
+    out[i] = *r;
+    out[i].text = xstrndup(r->text, r->len);
+    return 0;
+}
+
+static void test_logwire(void)
+{
+    /* deflate and back: empty, one byte, runs, text, noise, a long log */
+    sb_t big = {0};
+    uint32_t x = 12345;
+    char noise[5000];
+    for (int i = 0; i < 20000; i++)
+        sb_addf(&big, "2026-12-11T04:%02d:%02d.%03dZ INFO GET /item/%d 200 %d\n", i / 60000 % 60, i / 1000 % 60, i % 1000,
+                i * 7, i % 13);
+    for (size_t i = 0; i < sizeof noise; i++) {
+        x = x * 1103515245u + 12345u;
+        noise[i] = (char)(x >> 16);
+    }
+    {
+        char run[300];
+        const char *in[] = {"", "a", run, "abcabcabcabcabd hello hello hello", noise, big.s};
+        size_t len[] = {0, 1, sizeof run, 33, sizeof noise, big.len};
+        memset(run, 'a', sizeof run);
+        for (int i = 0; i < 6; i++) {
+            char *z, *back = NULL, *err = NULL;
+            size_t zl, bl = 0;
+            deflate_raw(in[i], len[i], &z, &zl);
+            CHECK(inflate_raw(z, zl, len[i] + 1, &back, &bl, &err) == 0);
+            CHECK(bl == len[i] && (!len[i] || (back && !memcmp(back, in[i], len[i]))));
+            if (i == 5)
+                CHECK(zl * 4 < len[i]); /* log lines shrink well, even with the fixed codes */
+            free(back);
+            free(err);
+            err = NULL;
+            if (len[i] > 10) { /* longer than allowed, and cut short */
+                CHECK(inflate_raw(z, zl, len[i] - 1, &back, &bl, &err) < 0);
+                free(err);
+                err = NULL;
+                CHECK(inflate_raw(z, zl / 2, len[i], &back, &bl, &err) < 0);
+                free(err);
+            }
+            free(z);
+        }
+    }
+    sb_free(&big);
+
+    /* a block of records: times going back, the journal, empty text */
+    {
+        logrec_t in[4] = {
+            {.ms = 1796962827123, .level = LL_INFO, .text = "one", .len = 3, .file = 0, .offset = 0, .seq = 0},
+            {.ms = 1796962827001, .level = LL_ERROR, .text = "two\n  more", .len = 10, .file = 1, .offset = 99, .seq = 1},
+            {.ms = 1796962900000, .level = LL_NONE, .text = "", .len = 0, .file = -1, .offset = 0, .seq = 7},
+            {.ms = -5, .level = LL_CRIT, .text = "neg", .len = 3, .file = 2, .offset = 1ull << 40, .seq = 8},
+        };
+        logrec_t out[5];
+        logblock_t b = {0};
+        tlv_t t = {0};
+        char *err = NULL;
+        memset(out, 0, sizeof out);
+        for (int i = 0; i < 4; i++)
+            logblock_add(&b, &in[i]);
+        logblock_take(&b, &t);
+        CHECK(b.n == 0 && b.raw.len == 0);
+        CHECK(logblock_read(t.buf, t.len, collect_rec, out, &err) == 0);
+        for (int i = 0; i < 4; i++) {
+            CHECK(out[i].ms == in[i].ms && out[i].level == in[i].level && out[i].len == in[i].len &&
+                  out[i].file == in[i].file && out[i].offset == in[i].offset && out[i].seq == in[i].seq);
+            CHECK(!memcmp(out[i].text, in[i].text, in[i].len));
+            free((char *)out[i].text);
+        }
+        /* a body that lies about its count */
+        {
+            tlv_t bad = {0};
+            const uint8_t *z;
+            size_t zl;
+            tlv_get(t.buf, t.len, 1, 0, &z, &zl);
+            tlv_add(&bad, 1, z, zl);
+            tlv_add_u32(&bad, 2, tlv_get_u32(t.buf, t.len, 2, 0));
+            tlv_add_u32(&bad, 3, 5);
+            memset(out, 0, sizeof out);
+            CHECK(logblock_read(bad.buf, bad.len, collect_rec, out, &err) < 0);
+            for (int i = 0; i < 5; i++)
+                free((char *)out[i].text);
+            free(err);
+            tlv_free(&bad);
+        }
+        tlv_free(&t);
+        logblock_free(&b);
+    }
+
+    /* the request, there and back */
+    {
+        logsrc_t src[2] = {{.name = "app", .path = "/var/log/app.log", .redact = "pw=\\S+", .service = "app"},
+                           {.name = "ssh", .journal = "ssh.service", .format = "journal"}};
+        logq_t q = {.port = 7601, .src = src, .nsrc = 2, .since = 1796955627123, .until = -1, .min_level = LL_WARN,
+                    .grep = "GET"},
+               r;
+        tlv_t t = {0};
+        char *err = NULL;
+        memset(q.token, 0xab, sizeof q.token);
+        logq_encode(&q, &t);
+        CHECK(logq_decode(t.buf, t.len, &r, &err) == 0);
+        CHECK(r.port == 7601 && r.nsrc == 2 && r.since == 1796955627123 && r.until == -1 && r.min_level == LL_WARN);
+        CHECK(!memcmp(r.token, q.token, sizeof q.token));
+        CHECK_STR(r.grep, "GET");
+        CHECK_STR(r.src[0].path, "/var/log/app.log");
+        CHECK_STR(r.src[0].redact, "pw=\\S+");
+        CHECK(r.src[0].journal == NULL && r.src[1].path == NULL);
+        CHECK_STR(r.src[1].journal, "ssh.service");
+        logq_free(&r);
+        tlv_free(&t);
+        tlv_add_u32(&t, 1, 7601); /* no token */
+        CHECK(logq_decode(t.buf, t.len, &r, &err) < 0);
+        free(err);
+        tlv_free(&t);
+    }
+}
+
 int main(void)
 {
     test_sha256();
@@ -521,6 +646,7 @@ int main(void)
     test_agents();
     test_reactor();
     test_logparse();
+    test_logwire();
     printf("unit: %d checks, %d failed\n", runs, fails);
     return fails ? 1 : 0;
 }

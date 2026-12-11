@@ -854,6 +854,51 @@ show stat" cat "$CNC_HOME/haproxy.log"
     fails "failed step exits non-zero" f maint web[1] --timeout 1 -i
     fails "bad timeout" f maint web[1] --timeout soon
 
+    # logs pulled from the agent: a port of its own, records merged by time, host, service
+    mkdir -p "$node/var/log/app"
+    printf '2026-12-11T04:00:00.100Z INFO one, rotated\n2026-12-11T04:00:02.000Z WARN login password=hunter2 ok\n' |
+        gzip >"$node/var/log/app/app.log.1.gz"
+    printf '2026-12-11T04:00:03.000Z ERROR three\n  at line 7\n2026-12-11T04:00:05.000Z INFO five\n' >"$node/var/log/app/app.log"
+    printf '2026-12-11T04:00:01.000Z INFO worker one\n2026-12-11T04:00:03.000Z DEBUG worker three\n' >"$node/var/log/app/worker.log"
+    f set db.logs.source[app].path /var/log/app/app.log -i >/dev/null
+    f set db.logs.source[app].redact 'password=[^ ]*' -i >/dev/null
+    f set db.logs.source[worker].path /var/log/app/worker.log -i >/dev/null
+    f set db.logs.source[worker].service app -i >/dev/null
+    f set db.logs.source[gone].path /var/log/app/none.log -i >/dev/null
+    contains "fetch needs a port" "port $port:" f analyse fetch db --ports "$port"
+    f set farm.analyse.ports 0 -i >/dev/null
+    out=$(f analyse fetch db 2>&1)
+    case $out in
+    *"04:00:00.100] db-1 app [info] "*"one, rotated"*"04:00:01.000] db-1 app [info] "*"worker one"*"WARN login *** ok"*"[error] "*"ERROR three
+  at line 7"*"worker three"*"five"*) ok ;;
+    *) bad "fetch merges sources in time order"; echo "$out" >&2 ;;
+    esac
+    case $out in *hunter2*) bad "redact before the record leaves the node" ;; *) ok ;; esac
+    contains "fetch notes a source without files" "gone: no files at /var/log/app/none.log" f analyse fetch db
+    contains "fetch summary" "app: 4 records (iso), 2 files" f analyse fetch db -v
+    contains "fetch total" "6 records from 1 of 1 nodes" f analyse fetch db -v
+    out=$(f analyse fetch db --source app --level warn 2>/dev/null)
+    case $out in *"[warn]"*"[error]"*) case $out in *"[info]"*) bad "fetch level filter" ;; *) ok ;; esac ;; *) bad "fetch level"; echo "$out" >&2 ;; esac
+    out=$(f analyse fetch db --since 2026-12-11T04:00:01Z --until 2026-12-11T04:00:03Z --source app,worker 2>/dev/null)
+    case $out in *"rotated"*|*"five"*) bad "fetch since/until"; echo "$out" >&2 ;; *"worker one"*"three"*) ok ;; *) bad "fetch since/until"; echo "$out" >&2 ;; esac
+    contains "fetch grep" "worker three" f analyse fetch db --grep 'w.rker t'
+    jexpect "fetch json" "6 db-1 app worker /var/log/app/app.log.1.gz 1796961600100" \
+        "len(d), d[0]['host'], d[0]['service'], d[1]['source'], d[0]['file'], d[0]['ms']" f analyse fetch db -o json
+    jexpect "fetch json order" "True" "[r['ms'] for r in d] == sorted(r['ms'] for r in d)" f analyse fetch db -o json
+    contains "fetch unknown source" "no node of these has a log source named nope" f analyse fetch db --source nope
+    contains "fetch bad level" "--level loud" f analyse fetch db --level loud
+    contains "fetch bad since" "--since someday" f analyse fetch db --since someday
+    f set web.logs.source[app].path /var/log/app/app.log -i >/dev/null
+    out=$(f analyse fetch 2>&1)
+    case $out in *"farm.web[0] web-1: no agent is enrolled for it"*) ok ;; *) bad "fetch with a node not enrolled"; echo "$out" >&2 ;; esac
+    case $out in *"worker three"*) ok ;; *) bad "fetch goes on past a node without an agent"; echo "$out" >&2 ;; esac
+    fails "fetch with a node failing exits non-zero" f analyse fetch
+    f rm 'web.logs.source[app].path' -i >/dev/null
+    for k in farm.analyse.ports 'db.logs.source[app].path' 'db.logs.source[app].redact' 'db.logs.source[worker].path' \
+        'db.logs.source[worker].service' 'db.logs.source[gone].path'; do
+        f rm "$k" -i >/dev/null
+    done
+
     # the agent gone, then the server gone: nothing changes, it stays pending
     kill $agent 2>/dev/null
     wait $agent 2>/dev/null
@@ -861,6 +906,7 @@ show stat" cat "$CNC_HOME/haproxy.log"
     f set db.nginx.worker_processes 6 -i >/dev/null
     contains "agent offline" "is not connected" f apply db -i
     contains "offline stays pending" "1 setting" f status db
+    contains "fetch from an offline agent" "the agent of db[0] is not connected" f analyse fetch db
     kill $server 2>/dev/null
     wait $server 2>/dev/null
     server=

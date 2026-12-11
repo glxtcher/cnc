@@ -22,4 +22,11 @@ int gz_is(const char *path);
 
 uint32_t crc32_update(uint32_t crc, const void *p, size_t n);
 
+/* raw deflate (no gzip header) of a buffer held in memory, appended to *out:
+ * LZ77 with hash chains and the fixed Huffman codes, one block. For the log
+ * blocks cncd sends and the segments of an analysis session. */
+void deflate_raw(const void *in, size_t n, char **out, size_t *out_len);
+/* the reverse; -1 with *err when damaged or longer than max */
+int inflate_raw(const void *in, size_t n, size_t max, char **out, size_t *out_len, char **err);
+
 #endif
