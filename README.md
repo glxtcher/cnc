@@ -256,6 +256,25 @@ cnc diff app[2] /etc/nginx/nginx.conf 1.4.0 2.0.0 # what changed; the second def
 The apply's line in the log names the new versions. Every version's content
 is kept under `$CNC_HOME/<cluster>/blobs/` by its sha256.
 
+### Drift
+
+A config file changed on the node outside cnc is drift: its content is no
+longer the newest version cnc wrote. cnc reads it through the agent, or from
+the simulated root.
+
+```sh
+cnc drift                                          # every node; exits 1 if a file drifted
+cnc drift app[2] -v                                # with the diff against cnc's version
+cnc drift revert app[2] /etc/nginx/nginx.conf -i   # cnc's version back, then the reload
+cnc drift adopt app[2] /etc/nginx/nginx.conf -i    # keep the node's file as the next version
+```
+
+Both `revert` and `adopt` show the diff first and go into the log. A revert
+through the agent is refused if the file changes again in between, and a failed
+reload puts the node's file back. `adopt` keeps the hand edit, because
+confctl only changes what cnc sets. A value that cnc also sets is still cnc's:
+change that with `cnc set`.
+
 ## Output
 
 `cnc log` prints one line per change, newest first, in local time, and always

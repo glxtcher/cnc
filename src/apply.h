@@ -48,6 +48,20 @@ int versions_load(const char *store_dir, const node_t *nd, fver_t **out); /* old
 void versions_free(fver_t *v, int n);
 char *blob_path(const char *store_dir, const char *sha);
 
+/* drift: the newest version of each config file cnc wrote, against the node's
+ * file now (fetched through the agent, or read from the simulated root) */
+typedef struct {
+    char *path, *version, *sha;
+    const char *state; /* "ok", "changed", "missing" */
+    char *now;         /* the node's content, NULL if missing */
+    size_t now_len;
+} drift_t;
+int drift_check(const char *store_dir, const node_t *nd, drift_t **out, char **err); /* -1: not reachable */
+void drift_free(drift_t *d, int n);
+/* adopt (the node's content becomes the next version) or revert (the last version goes back,
+ * and its reload runs); 0 on success, *detail says what happened or why not */
+int drift_fix(const char *store_dir, const node_t *nd, const char *path, int revert, int record, char **detail);
+
 /* number of settings that differ between applied and desired, -1 on error */
 int node_pending(cluster_t *c, const node_t *nd, const char *store_dir, int *applied_record);
 
