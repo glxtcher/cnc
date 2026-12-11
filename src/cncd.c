@@ -11,7 +11,8 @@
  * controller read; when a reload fails, the old files go back.
  *
  * Environment: CNCD_ROOT puts the node's /etc under another directory (tests),
- * CNCD_SYSTEMCTL is the systemctl to run (default "systemctl").
+ * CNCD_SYSTEMCTL is the systemctl to run (default "systemctl"), CNCD_HAPROXY_SOCK
+ * is HAProxy's runtime socket for maintenance steps (default /run/haproxy/admin.sock).
  *
  * Files in CNCD_HOME (default /var/lib/cncd):
  *   agent.key     this agent's private key, hex (0600)
@@ -28,7 +29,9 @@
 
 #include <dirent.h>
 #include <glob.h>
+#include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -683,6 +686,195 @@ static void handle_apply(conn_t *c, msg_t *m)
     free(ch);
 }
 
+/* ---- maintenance steps: HAProxy's runtime API ----
+ *
+ * STEP body: 1 action ("drain" or "ready"), 2 backend, 3 server, 4 timeout in seconds.
+ *   drain   no new sessions to the server; wait until its sessions are gone
+ *           (or the timeout), then maintenance
+ *   ready   back in service; wait until its health check says UP
+ * The answer is a RESULT like apply's: 1 "ok" or "failed", 2 lines of detail.
+ */
+static const char *haproxy_sock(void)
+{
+    const char *s = getenv("CNCD_HAPROXY_SOCK");
+    return s && *s ? s : "/run/haproxy/admin.sock";
+}
+
+/* one command, one answer: the socket closes after it in non-interactive mode */
+static int haproxy_cmd(const char *cmd, char **out, char **err)
+{
+    struct sockaddr_un sa;
+    sb_t b = {0};
+    char buf[4096];
+    ssize_t r;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct timeval tv = {5, 0};
+
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", haproxy_sock());
+    if (fd < 0 || connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
+        *err = xasprintf("HAProxy's runtime socket %s: %s", haproxy_sock(), strerror(errno));
+        if (fd >= 0)
+            close(fd);
+        return -1;
+    }
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (write(fd, cmd, strlen(cmd)) < 0 || write(fd, "\n", 1) < 0) {
+        *err = xasprintf("HAProxy's runtime socket: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    while ((r = read(fd, buf, sizeof buf)) > 0)
+        sb_addn(&b, buf, (size_t)r);
+    close(fd);
+    *out = sb_take(&b);
+    return 0;
+}
+
+/* the server's row of "show stat": its current sessions and status */
+static int haproxy_server(const char *be, const char *sv, long *scur, char *status, size_t sl, char **err)
+{
+    char *out = NULL, *save = NULL;
+    int c_scur = -1, c_status = -1, found = 0;
+    if (haproxy_cmd("show stat", &out, err) < 0)
+        return -1;
+    for (char *l = strtok_r(out, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
+        char *f[64], *s2 = NULL;
+        int n = 0;
+        if (l[0] == '#') {
+            for (char *t = strtok_r(l + 1, ",", &s2); t && n < 64; t = strtok_r(NULL, ",", &s2), n++) {
+                while (*t == ' ')
+                    t++;
+                if (!strcmp(t, "scur"))
+                    c_scur = n;
+                else if (!strcmp(t, "status"))
+                    c_status = n;
+            }
+            continue;
+        }
+        /* fields may be empty: split by hand */
+        f[n++] = l;
+        for (char *p = l; *p && n < 64; p++)
+            if (*p == ',') {
+                *p = 0;
+                f[n++] = p + 1;
+            }
+        if (c_scur < 0 || c_status < 0 || n <= c_scur || n <= c_status || n < 2)
+            continue;
+        if (!strcmp(f[0], be) && !strcmp(f[1], sv)) {
+            *scur = atol(f[c_scur]);
+            snprintf(status, sl, "%s", f[c_status]);
+            found = 1;
+            break;
+        }
+    }
+    free(out);
+    if (!found) {
+        *err = xasprintf("HAProxy has no server %s/%s", be, sv);
+        return -1;
+    }
+    return 0;
+}
+
+static int haproxy_state(const char *be, const char *sv, const char *state, char **err)
+{
+    char *cmd = xasprintf("set server %s/%s state %s", be, sv, state), *out = NULL;
+    int rc = haproxy_cmd(cmd, &out, err);
+    free(cmd);
+    if (rc == 0 && out && *trim(out)) {
+        *err = xasprintf("HAProxy: %s", trim(out));
+        rc = -1;
+    }
+    free(out);
+    return rc;
+}
+
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static void handle_step(conn_t *c, msg_t *m)
+{
+    char *act = tlv_get_str(m->body, m->len, 1, 0), *be = tlv_get_str(m->body, m->len, 2, 0),
+         *sv = tlv_get_str(m->body, m->len, 3, 0), *err = NULL, status[64] = "";
+    uint32_t timeout = tlv_get_u32(m->body, m->len, 4, 0);
+    double until = now_s() + timeout;
+    long scur = 0;
+    int ok = 1;
+    sb_t d = {0};
+    tlv_t t = {0};
+
+    if (!act || !be || !sv || strpbrk(be, " /\n") || strpbrk(sv, " /\n")) {
+        sb_addf(&d, "refused: a step needs an action, a backend and a server");
+        ok = 0;
+    } else if (!strcmp(act, "drain")) {
+        if (haproxy_state(be, sv, "drain", &err) < 0) {
+            ok = 0;
+        } else {
+            for (;;) {
+                if (haproxy_server(be, sv, &scur, status, sizeof status, &err) < 0) {
+                    ok = 0;
+                    break;
+                }
+                if (scur == 0 || now_s() >= until)
+                    break;
+                usleep(250 * 1000);
+            }
+            if (ok && haproxy_state(be, sv, "maint", &err) < 0)
+                ok = 0;
+            if (ok && scur)
+                sb_addf(&d, "in maintenance; %ld session%s still open after %us", scur,
+                        scur == 1 ? "" : "s", timeout);
+            else if (ok)
+                sb_addf(&d, "drained, in maintenance");
+        }
+    } else if (!strcmp(act, "ready")) {
+        if (haproxy_state(be, sv, "ready", &err) < 0) {
+            ok = 0;
+        } else {
+            for (;;) {
+                if (haproxy_server(be, sv, &scur, status, sizeof status, &err) < 0) {
+                    ok = 0;
+                    break;
+                }
+                if (!strncmp(status, "UP", 2) || !strcmp(status, "no check") || now_s() >= until)
+                    break;
+                usleep(250 * 1000);
+            }
+            if (ok && (!strncmp(status, "UP", 2) || !strcmp(status, "no check")))
+                sb_addf(&d, "ready, %s", status);
+            else if (ok) {
+                sb_addf(&d, "ready, but still %s after %us", status, timeout);
+                ok = 0;
+            }
+        }
+    } else {
+        sb_addf(&d, "refused: unknown step %s", act);
+        ok = 0;
+    }
+    if (err) {
+        sb_addf(&d, "%s", err);
+        free(err);
+    }
+    fprintf(stderr, "cncd: step %s %s/%s: %s\n", act ? act : "?", be ? be : "?", sv ? sv : "?",
+            ok ? "ok" : "failed");
+    tlv_add_str(&t, 1, ok ? "ok" : "failed");
+    {
+        char *s2 = sb_take(&d);
+        tlv_add_str(&t, 2, s2);
+        free(s2);
+    }
+    conn_send(c, MSG_RESULT, m->stream, t.buf, t.len);
+    tlv_free(&t);
+    free(act);
+    free(be);
+    free(sv);
+}
+
 /* ---- commands ---- */
 
 static int cmd_enroll(int argc, char **argv)
@@ -794,6 +986,8 @@ static int session(controller_t *ctl, int once, char **err)
             handle_fetch(&c, &m);
         } else if (m.type == MSG_APPLY) {
             handle_apply(&c, &m);
+        } else if (m.type == MSG_STEP) {
+            handle_step(&c, &m);
         } else {
             t.len = 0;
             tlv_add_str(&t, 1, "this agent does not handle that message yet");

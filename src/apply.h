@@ -20,6 +20,7 @@ typedef struct {
     int write;             /* -i */
     int verbose;
     int record;            /* the journal record the desired state comes from */
+    const char *only;      /* apply just this layer ("front"); the others stay pending */
 } apply_opts_t;
 
 typedef struct {

@@ -337,6 +337,89 @@ static int desired_state(cluster_t *c, const node_t *nd, kvlist_t *out, char **e
     return 0;
 }
 
+/* ---- load balancer fronts, written as HAProxy config ---- */
+
+static const char *kv_val(const kvlist_t *l, const char *fmt, const char *name)
+{
+    char *p = xasprintf(fmt, name);
+    const kv_t *k = kv_get(l, p);
+    free(p);
+    return k ? k->value : NULL;
+}
+
+static void kv_put(kvlist_t *l, char *path, char *value)
+{
+    l->v = xrealloc(l->v, sizeof(kv_t) * (size_t)(l->n + 1));
+    l->v[l->n].path = path;
+    l->v[l->n].value = value;
+    l->v[l->n].origin = NULL;
+    l->n++;
+}
+
+/* front[NAME].{proto,listen,tls,crt,balance,server[HOST]} -> haproxy.frontend/backend[NAME] */
+static int lb_map(const kvlist_t *st, kvlist_t *out, char **err)
+{
+    strv_t names = {0};
+    for (int i = 0; i < st->n; i++) {
+        const char *p = st->v[i].path, *e;
+        if (strncmp(p, "front[", 6) || !(e = strchr(p + 6, ']')))
+            continue;
+        {
+            char *n = xstrndup(p + 6, (size_t)(e - p - 6));
+            if (strv_find(&names, n) < 0)
+                strv_push(&names, n);
+            else
+                free(n);
+        }
+    }
+    for (int i = 0; i < names.n; i++) {
+        const char *n = names.v[i];
+        const char *proto = kv_val(st, "front[%s].proto", n), *listen = kv_val(st, "front[%s].listen", n);
+        const char *tls = kv_val(st, "front[%s].tls", n), *crt = kv_val(st, "front[%s].crt", n);
+        const char *bal = kv_val(st, "front[%s].balance", n), *mode;
+        char *pre;
+        if (!proto)
+            proto = "http";
+        if (!strcmp(proto, "udp")) {
+            *err = xasprintf("front[%s]: udp needs another engine than HAProxy (no module yet)", n);
+            goto fail;
+        }
+        if (strcmp(proto, "http") && strcmp(proto, "tcp")) {
+            *err = xasprintf("front[%s].proto: %s (http, tcp or udp)", n, proto);
+            goto fail;
+        }
+        if (!listen) {
+            *err = xasprintf("front[%s] has no listen port", n);
+            goto fail;
+        }
+        mode = proto;
+        kv_put(out, xasprintf("haproxy.frontend[%s].bind", n),
+               xasprintf("%s%s%s%s", strchr(listen, ':') ? "" : "*:", listen,
+                         tls && !strcmp(tls, "on") ? " ssl crt " : "",
+                         tls && !strcmp(tls, "on") ? (crt ? crt : "/etc/haproxy/certs/") : ""));
+        kv_put(out, xasprintf("haproxy.frontend[%s].mode", n), xstrdup(mode));
+        kv_put(out, xasprintf("haproxy.frontend[%s].default_backend", n), xstrdup(n));
+        kv_put(out, xasprintf("haproxy.backend[%s].mode", n), xstrdup(mode));
+        if (bal)
+            kv_put(out, xasprintf("haproxy.backend[%s].balance", n), xstrdup(bal));
+        pre = xasprintf("front[%s].server[", n);
+        for (int k = 0; k < st->n; k++)
+            if (!strncmp(st->v[k].path, pre, strlen(pre))) {
+                /* confctl's value is the whole line after "server", name first */
+                const char *host = st->v[k].path + strlen(pre);
+                kv_put(out, xasprintf("haproxy.backend[%s].%s", n, host - 7),
+                       xasprintf("%.*s %s", (int)strcspn(host, "]"), host, st->v[k].value));
+            }
+        free(pre);
+    }
+    strv_free(&names);
+    return 0;
+fail:
+    strv_free(&names);
+    kvlist_free(out);
+    return -1;
+}
+
 /* ---- nodes with an agent ----
  *
  * The files a change touches are fetched from the node into a staging root,
@@ -355,6 +438,7 @@ static const char *fetch_globs(const char *layer)
                   "/etc/nginx/modules-enabled/* /etc/nginx/snippets/*"},
         {"varnish", "/etc/varnish/*.vcl"},
         {"haproxy", "/etc/haproxy/haproxy.cfg"},
+        {"front", "/etc/haproxy/haproxy.cfg"},
         {"redis", "/etc/redis/*.conf /etc/redis.conf"},
         {"mysql", "/etc/mysql/*.cnf /etc/my.cnf /etc/mysql/conf.d/* /etc/mysql/mariadb.conf.d/* "
                   "/etc/mysql/mysql.conf.d/*"},
@@ -826,7 +910,7 @@ static void print_diff_lines(const kvlist_t *have, const kvlist_t *want, const c
 static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, apply_result_t *r)
 {
     kvlist_t want = {0}, have = {0};
-    strv_t layers = {0}, skipped = {0}, failed = {0};
+    strv_t layers = {0}, skipped = {0}, failed = {0}, held = {0};
     char *err = NULL, *root = sim_root(o->store_dir, nd);
     int record, changed = 0;
     remote_t rm = {0};
@@ -865,7 +949,20 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
             else
                 free(l);
         }
+    if (o->only) {
+        /* the other layers stay as they were applied */
+        strv_t keep = {0};
+        for (int i = 0; i < layers.n; i++) {
+            if (!strcmp(layers.v[i], o->only))
+                strv_push(&keep, xstrdup(layers.v[i]));
+            else
+                strv_push(&held, xstrdup(layers.v[i]));
+        }
+        strv_free(&layers);
+        layers = keep;
+    }
     if (!layers.n) {
+        strv_free(&held);
         kvlist_free(&want);
         kvlist_free(&have);
         free(root);
@@ -907,34 +1004,56 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
             continue;
         }
 
-        if (in_list(apps, layer)) {
+        if (in_list(apps, layer) || !strcmp(layer, "front")) {
             /* one confctl batch per application: the whole change, or nothing */
             sb_t batch = {0};
-            char *out = NULL, *app = xasprintf("--%s", layer);
-            size_t ll = strlen(layer);
+            kvlist_t fw = {0}, fh = {0};
+            const kvlist_t *W = &want, *H = &have;
+            const char *eff = layer;
+            char *out = NULL, *app;
+            size_t ll;
             int rc;
-            for (int i = 0; i < want.n; i++) {
-                const kv_t *old = kv_get(&have, want.v[i].path);
-                if (strncmp(want.v[i].path, layer, ll) || want.v[i].path[ll] != '.')
+            if (!strcmp(layer, "front")) {
+                /* load balancer fronts are written as HAProxy config */
+                char *e2 = NULL;
+                if (lb_map(&want, &fw, &err) < 0 || lb_map(&have, &fh, &e2) < 0) {
+                    printf("      %s\n", err ? err : e2);
+                    free(err);
+                    free(e2);
+                    err = NULL;
+                    kvlist_free(&fw);
+                    kvlist_free(&fh);
+                    strv_push(&failed, xstrdup(layer));
                     continue;
-                if (old && !strcmp(old->value, want.v[i].value))
+                }
+                W = &fw;
+                H = &fh;
+                eff = "haproxy";
+            }
+            app = xasprintf("--%s", eff);
+            ll = strlen(eff);
+            for (int i = 0; i < W->n; i++) {
+                const kv_t *old = kv_get(H, W->v[i].path);
+                if (strncmp(W->v[i].path, eff, ll) || W->v[i].path[ll] != '.')
+                    continue;
+                if (old && !strcmp(old->value, W->v[i].value))
                     continue;
                 sb_add(&batch, "set ");
-                sq(&batch, want.v[i].path + ll + 1);
+                sq(&batch, W->v[i].path + ll + 1);
                 sb_addc(&batch, ' ');
-                sq(&batch, want.v[i].value);
+                sq(&batch, W->v[i].value);
                 sb_addc(&batch, '\n');
             }
-            for (int i = 0; i < have.n; i++) {
-                if (strncmp(have.v[i].path, layer, ll) || have.v[i].path[ll] != '.')
+            for (int i = 0; i < H->n; i++) {
+                if (strncmp(H->v[i].path, eff, ll) || H->v[i].path[ll] != '.')
                     continue;
-                if (kv_get(&want, have.v[i].path))
+                if (kv_get(W, H->v[i].path))
                     continue;
                 sb_add(&batch, "rm ");
-                sq(&batch, have.v[i].path + ll + 1);
+                sq(&batch, H->v[i].path + ll + 1);
                 sb_add(&batch, " --if ");
                 {
-                    char *t = xasprintf("exists %s", have.v[i].path + ll + 1);
+                    char *t = xasprintf("exists %s", H->v[i].path + ll + 1);
                     sq(&batch, t);
                     free(t);
                 }
@@ -979,6 +1098,8 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
             free(out);
             free(app);
             sb_free(&batch);
+            kvlist_free(&fw);
+            kvlist_free(&fh);
         } else if (!strcmp(layer, "hostname")) {
             const kv_t *h = kv_get(&want, "hostname");
             if (o->write && h) {
@@ -1095,7 +1216,7 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
         next.v = xcalloc((size_t)(want.n + have.n + 1), sizeof(kv_t));
         for (int i = 0; i < want.n; i++) {
             char *l = layer_of(want.v[i].path);
-            int keep_old = strv_find(&failed, l) >= 0 || strv_find(&skipped, l) >= 0;
+            int keep_old = strv_find(&failed, l) >= 0 || strv_find(&skipped, l) >= 0 || strv_find(&held, l) >= 0;
             free(l);
             if (keep_old)
                 continue;
@@ -1105,7 +1226,7 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
         }
         for (int i = 0; i < have.n; i++) {
             char *l = layer_of(have.v[i].path);
-            int keep_old = strv_find(&failed, l) >= 0 || strv_find(&skipped, l) >= 0;
+            int keep_old = strv_find(&failed, l) >= 0 || strv_find(&skipped, l) >= 0 || strv_find(&held, l) >= 0;
             free(l);
             if (!keep_old)
                 continue;
@@ -1154,6 +1275,7 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
     strv_free(&layers);
     strv_free(&skipped);
     strv_free(&failed);
+    strv_free(&held);
     kvlist_free(&want);
     kvlist_free(&have);
     free(root);
