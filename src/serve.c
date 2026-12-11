@@ -57,8 +57,9 @@ typedef struct {
     uint8_t tok_id[8];
 } client_t;
 
-static void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void logmsg(const char *fmt, ...)
+/* one line per event: [time] [who] what */
+static void logmsg(const char *who, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void logmsg(const char *who, const char *fmt, ...)
 {
     char ts[32], line[1024];
     time_t now = time(NULL);
@@ -69,7 +70,7 @@ static void logmsg(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
-    fprintf(stderr, "%s %s\n", ts, line);
+    fprintf(stderr, "[%s] [%s] %s\n", ts, who, line);
 }
 
 /* ---- the journal, shared with the command line ---- */
@@ -246,14 +247,14 @@ static void enroll(client_t *cl, conn_t *c)
     if (conn_recv(c, &m) < 0 || m.type != MSG_ENROLL) {
         if (m.type)
             send_error(c, m.stream, "expected an enrollment request");
-        logmsg("%s: enrollment broke off", cl->peer);
+        logmsg(cl->peer, "enrollment broke off");
         msg_free(&m);
         return;
     }
     host = tlv_get_str(m.body, m.len, 1, 0);
     if (load_cluster(srv, &cs, &err) < 0) {
         send_error(c, m.stream, "controller: %s", err);
-        logmsg("%s: %s", cl->peer, err);
+        logmsg(cl->peer, "%s", err);
         goto out;
     }
     name = xasprintf("%s[%d]", cl->tok_group, cl->tok_index);
@@ -264,12 +265,12 @@ static void enroll(client_t *cl, conn_t *c)
     }
     if (token_claim(srv->store, cl->tok_id) < 0) {
         send_error(c, m.stream, "this token was already used");
-        logmsg("%s: token for %s used twice", cl->peer, name);
+        logmsg(cl->peer, "token for %s used twice", name);
         goto out_c;
     }
     if (agent_key_save(srv->store, nd->group, nd->index, c->peer, &err) < 0) {
         send_error(c, m.stream, "controller: %s", err);
-        logmsg("%s: %s", cl->peer, err);
+        logmsg(cl->peer, "%s", err);
         goto out_c;
     }
     hex_encode(c->peer, 32, keyhex);
@@ -280,7 +281,7 @@ static void enroll(client_t *cl, conn_t *c)
     {
         char *author = xasprintf("agent:%s", name);
         if (record(srv, author, "enroll", &op, 1, &err) < 0)
-            logmsg("%s: enrolled, but the change log: %s", name, err);
+            logmsg(name, "enrolled, but the change log: %s", err);
         free(author);
     }
     op_free(&op);
@@ -289,7 +290,7 @@ static void enroll(client_t *cl, conn_t *c)
     tlv_add_str(&t, 3, nd->host);
     conn_send(c, MSG_ENROLL, m.stream, t.buf, t.len);
     tlv_free(&t);
-    logmsg("%s: enrolled as %s.%s (%s)", cl->peer, srv->cluster, name, detail);
+    logmsg(cl->peer, "enrolled as %s.%s (%s)", srv->cluster, name, detail);
 out_c:
     cluster_free(&cs);
 out:
@@ -483,7 +484,7 @@ static void facts(client_t *cl, const char *name, const char *group, int index, 
             break;
         }
         if (!fact_ok(k, v) || strv_find(&np, k) >= 0) {
-            logmsg("%s: fact %s dropped (not a plain path and value)", name, k);
+            logmsg(name, "fact %s dropped (not a plain path and value)", k);
             free(k);
             free(v);
             continue;
@@ -522,11 +523,11 @@ static void facts(client_t *cl, const char *name, const char *group, int index, 
     if (nops) {
         char *author = xasprintf("agent:%s", name);
         if (record(srv, author, "facts", ops, nops, &err) < 0)
-            logmsg("%s: facts stored, but the change log: %s", name, err);
+            logmsg(name, "facts stored, but the change log: %s", err);
         else if (first)
-            logmsg("%s: first report, %d facts", name, np.n);
+            logmsg(name, "first report, %d facts", np.n);
         else
-            logmsg("%s: %d fact%s changed", name, nops, nops == 1 ? "" : "s");
+            logmsg(name, "%d fact%s changed", nops, nops == 1 ? "" : "s");
         free(author);
     }
 out:
@@ -581,7 +582,7 @@ static void agent_session(client_t *cl, conn_t *c)
         char kh[65];
         hex_encode(c->peer, 32, kh);
         send_error(c, 0, "unknown agent key %.16s: enroll this node first (cnc enroll)", kh);
-        logmsg("%s: unknown agent key %.16s, closed", cl->peer, kh);
+        logmsg(cl->peer, "unknown agent key %.16s, closed", kh);
         return;
     }
     name = xasprintf("%s[%d]", group, index);
@@ -589,7 +590,7 @@ static void agent_session(client_t *cl, conn_t *c)
     line = xasprintf("%ld %s\n", (long)time(NULL), cl->peer);
     write_file_atomic(seen, line, strlen(line), 0644);
     free(line);
-    logmsg("%s: %s connected", cl->peer, name);
+    logmsg(cl->peer, "%s connected", name);
 
     memset(&sess, 0, sizeof sess);
     sess.group = group;
@@ -632,7 +633,7 @@ static void agent_session(client_t *cl, conn_t *c)
         msg_free(&m);
     }
     session_end(&sess);
-    logmsg("%s: %s disconnected", cl->peer, name);
+    logmsg(cl->peer, "%s disconnected", name);
     free(seen);
     free(name);
     free(group);
@@ -644,7 +645,7 @@ static void *client_task(void *arg)
     conn_t c;
 
     if (conn_accept_any(&c, cl->fd, cl->srv->priv, psk_lookup, cl) < 0) {
-        logmsg("%s: handshake failed (wrong or expired token, or not a cnc agent)", cl->peer);
+        logmsg(cl->peer, "handshake failed (wrong or expired token, or not a cnc agent)");
         close(cl->fd);
     } else {
         if (c.pattern == NOISE_XXPSK3)

@@ -894,16 +894,19 @@ static void print_diff_lines(const kvlist_t *have, const kvlist_t *want, const c
             continue;
         old = kv_get(have, want->v[i].path);
         if (!old)
-            printf("      %s: (none) -> %s\n", want->v[i].path, want->v[i].value);
+            printf("      %s%s%s: (none) -> %s%s%s\n", col(C_ADDR), want->v[i].path, col(C_RESET), col(C_NEW),
+                   want->v[i].value, col(C_RESET));
         else if (strcmp(old->value, want->v[i].value))
-            printf("      %s: %s -> %s\n", want->v[i].path, old->value, want->v[i].value);
+            printf("      %s%s%s: %s%s%s -> %s%s%s\n", col(C_ADDR), want->v[i].path, col(C_RESET), col(C_OLD),
+                   old->value, col(C_RESET), col(C_NEW), want->v[i].value, col(C_RESET));
     }
     for (int i = 0; i < have->n; i++) {
         char *l = layer_of(have->v[i].path);
         int match = !strcmp(l, layer);
         free(l);
         if (match && !kv_get(want, have->v[i].path))
-            printf("      %s: %s -> (none)\n", have->v[i].path, have->v[i].value);
+            printf("      %s%s%s: %s%s%s -> (none)\n", col(C_ADDR), have->v[i].path, col(C_RESET), col(C_OLD),
+                   have->v[i].value, col(C_RESET));
     }
 }
 

@@ -11,10 +11,44 @@
 
 const char *prog_name = "cnc";
 
+int color_on;
+static int color_err;
+
+static int color_auto(int fd)
+{
+    const char *t = getenv("TERM");
+    if (getenv("NO_COLOR") && *getenv("NO_COLOR"))
+        return 0;
+    return isatty(fd) && !(t && !strcmp(t, "dumb"));
+}
+
+void color_init(const char *when)
+{
+    if (when && !strcmp(when, "always"))
+        color_on = color_err = 1;
+    else if (when && !strcmp(when, "never"))
+        color_on = color_err = 0;
+    else if (!when || !strcmp(when, "auto")) {
+        color_on = color_auto(1);
+        color_err = color_auto(2);
+    } else
+        die("--color=%s: always, never or auto", when);
+}
+
+const char *col(int c)
+{
+    static const char *esc[C_NCOLORS] = {
+        [C_RESET] = "\033[0m", [C_DIM] = "\033[2m",   [C_BOLD] = "\033[1m",   [C_ADDR] = "\033[34m",
+        [C_OLD] = "\033[31m",  [C_NEW] = "\033[32m",  [C_ID] = "\033[33m",    [C_USER] = "\033[36m",
+        [C_KIND] = "\033[35m", [C_OK] = "\033[32m",   [C_WARN] = "\033[33m",  [C_FAIL] = "\033[1;31m",
+    };
+    return color_on && c >= 0 && c < C_NCOLORS ? esc[c] : "";
+}
+
 void die(const char *fmt, ...)
 {
     va_list ap;
-    fprintf(stderr, "%s: ", prog_name);
+    fprintf(stderr, "%s%s:%s ", color_err ? "\033[1;31m" : "", prog_name, color_err ? "\033[0m" : "");
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);

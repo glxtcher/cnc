@@ -15,6 +15,13 @@ char *xasprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 extern const char *prog_name; /* "cnc" or "cncd", for messages */
 void die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
 
+/* colors: on when the stream is a terminal, unless NO_COLOR is set or TERM is dumb;
+ * --color=always|never|auto overrides (color_init) */
+enum { C_RESET, C_DIM, C_BOLD, C_ADDR, C_OLD, C_NEW, C_ID, C_USER, C_KIND, C_OK, C_WARN, C_FAIL, C_NCOLORS };
+extern int color_on;
+void color_init(const char *when); /* NULL or "auto": look at stdout */
+const char *col(int c);            /* the escape for c, or "" with colors off */
+
 /* growable string */
 typedef struct {
     char *s;
