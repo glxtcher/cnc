@@ -628,6 +628,21 @@ contains "agent completion" "web[0]" d complete 'web['
 contains "agent completion paths" "web[0].app." d complete 'web[0].a'
 bash -n -c "$(d --bash-completion)" 2>/dev/null && ok || bad "cncd bash completion parses"
 
+# cncd run -d: in the background, its lines to the journal or a file (no journal here)
+out=$(CNC_JOURNAL_SOCKET= CNC_LOG_FILE="$CNC_HOME/cncd.log" d run -d 2>&1)
+bgagent=$(printf '%s\n' "$out" | sed -n 's/^cncd: in the background, pid \([0-9]*\),.*/\1/p')
+contains "cncd run -d output" "logging to $CNC_HOME/cncd.log" echo "$out"
+if [ -n "$bgagent" ]; then
+    for i in $(seq 1 50); do grep -q "connected to" "$CNC_HOME/cncd.log" 2>/dev/null && break; sleep 0.1; done
+    contains "cncd run -d log" "cncd: started in the background" cat "$CNC_HOME/cncd.log"
+    contains "cncd run -d connects" "cncd: connected to $ctl as web[0]" cat "$CNC_HOME/cncd.log"
+    kill "$bgagent" 2>/dev/null
+    for i in $(seq 1 50); do kill -0 "$bgagent" 2>/dev/null || break; sleep 0.1; done
+else
+    bad "cncd run -d printed no pid"
+fi
+fails "cncd run -d --once" d run -d --once
+
 # keys: one the controller never saw, a controller that is not ours, a revoked one
 mkdir -p "$CNC_HOME/stranger"
 cp "$CNC_HOME/agent/controller" "$CNC_HOME/stranger/controller"
@@ -1251,6 +1266,54 @@ else
 fi
 kill $server 2>/dev/null
 server=
+
+# ---- serve -d: in the background, the log to the journal or a file ----
+
+# no journal: appended to the file, the command returns once the port is open
+out=$(CNC_JOURNAL_SOCKET= CNC_LOG_FILE="$CNC_HOME/bg.log" "$CNC" -c farm serve -d --listen 127.0.0.1:0 2>&1)
+server=$(printf '%s\n' "$out" | sed -n 's/.*background, pid \([0-9]*\),.*/\1/p')
+case $out in *"cnc serve: cluster farm on 127.0.0.1:"*"logging to $CNC_HOME/bg.log"*) ok ;; *) bad "serve -d output"; echo "$out" >&2 ;; esac
+if [ -n "$server" ]; then
+    kill -0 "$server" 2>/dev/null && ok || bad "serve -d not running"
+    for i in $(seq 1 50); do grep -q "started in the background" "$CNC_HOME/bg.log" 2>/dev/null && break; sleep 0.1; done
+    contains "serve -d log format" "] [serve] started in the background, cluster farm" cat "$CNC_HOME/bg.log"
+    case $(cat "$CNC_HOME/bg.log") in *"$(printf '\033')"*|"<6>"*) bad "serve -d log has colors or a level prefix" ;; *) ok ;; esac
+    contains "serve -d is the running server" "cnc serve is running for farm" f restore "$CNC_HOME/farm.backup" -i
+    kill "$server" 2>/dev/null
+    for i in $(seq 1 50); do kill -0 "$server" 2>/dev/null || break; sleep 0.1; done
+    server=
+else
+    bad "serve -d printed no pid"
+fi
+fails "serve -d with a log it cannot write" env CNC_JOURNAL_SOCKET= CNC_LOG_FILE="$CNC_HOME/no/such/dir/cnc.log" "$CNC" -c farm serve -d --listen 127.0.0.1:0
+
+# a journal: what sd_journal_stream_fd() sends, then the lines with their priority
+if command -v python3 >/dev/null 2>&1; then
+    js="$CNC_HOME/journal.sock"
+    python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1]); s.listen(1)
+c, _ = s.accept()
+with open(sys.argv[2], "wb", buffering=0) as f:
+    while True:
+        b = c.recv(4096)
+        if not b:
+            break
+        f.write(b)
+' "$js" "$CNC_HOME/journal.out" &
+    jpid=$!
+    for i in $(seq 1 50); do [ -S "$js" ] && break; sleep 0.1; done
+    out=$(CNC_JOURNAL_SOCKET="$js" "$CNC" -c farm serve -d --listen 127.0.0.1:0 2>&1)
+    server=$(printf '%s\n' "$out" | sed -n 's/.*background, pid \([0-9]*\),.*/\1/p')
+    contains "serve -d to the journal" "logging to the systemd journal" echo "$out"
+    for i in $(seq 1 50); do grep -q "started in the background" "$CNC_HOME/journal.out" 2>/dev/null && break; sleep 0.1; done
+    contains "journal stream header" "$(printf 'cnc\n\n6\n1\n0\n0\n0\n<6>[')" cat "$CNC_HOME/journal.out"
+    contains "journal line" "] [serve] started in the background" cat "$CNC_HOME/journal.out"
+    [ -n "$server" ] && kill "$server" 2>/dev/null
+    wait $jpid 2>/dev/null
+    server=
+fi
 
 echo "e2e: $((pass + fail)) checks, $fail failed"
 [ "$fail" -eq 0 ]

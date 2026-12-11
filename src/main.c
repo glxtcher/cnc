@@ -106,8 +106,10 @@ static const char *usage_text =
     "                                     ones posted or given up\n"
     "  secret set NAME | list | rm NAME   values for @secret:NAME (set reads stdin), kept in\n"
     "                                     $store/secrets, never in the journal\n"
-    "  serve [--listen ADDR]              serve agents (default :7531, or the port of the\n"
-    "                                     cluster setting cnc.controller)\n"
+    "  serve [--listen ADDR] [-d]         serve agents (default :7531, or the port of the\n"
+    "                                     cluster setting cnc.controller); -d runs it in the\n"
+    "                                     background, logging to the systemd journal if there\n"
+    "                                     is one, else to /var/log/cnc.log\n"
     "  --bash-completion                  print the bash completion script\n"
     "\n"
     "-o json gives get, list, log, status, versions, drift, logs, agents, mon and alerts as JSON.\n"
@@ -145,6 +147,7 @@ typedef struct {
     int canary;     /* --canary N */
     const char *pause;
     int no_drain;   /* --no-drain */
+    int daemon;     /* -d, serve in the background */
     strv_t args;    /* positional arguments, not owned */
 } opts_t;
 
@@ -185,6 +188,8 @@ static void parse_opts(int argc, char **argv, opts_t *o)
             o->pause = argv[++i];
         else if (!strcmp(a, "--no-drain"))
             o->no_drain = 1;
+        else if (!strcmp(a, "-d") || !strcmp(a, "--daemon"))
+            o->daemon = 1;
         else if (!strcmp(a, "--with") && i + 1 < argc)
             o->with = argv[++i];
         else if ((!strcmp(a, "-o") || !strcmp(a, "--output")) && i + 1 < argc) {
@@ -4896,7 +4901,7 @@ static int cmd_serve(const opts_t *o, const char *cluster)
     name = xstrdup(s.c.name);
     dir = xstrdup(s.dir);
     store_close(&s);
-    return serve_main(dir, name, listen, "cnc " CNC_VERSION);
+    return serve_main(dir, name, listen, "cnc " CNC_VERSION, o->daemon);
 }
 
 /* ---- shell completion ---- */
@@ -5038,7 +5043,7 @@ static const char *bash_completion =
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
-    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen --timeout --rolling --canary --pause --no-drain --with --color=always --color=never --failed --since --follow' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen --timeout --rolling --canary --pause --no-drain --daemon --with --color=always --color=never --failed --since --follow' -- \"$cur\"))\n"
     "        return ;; esac\n"
     "    case $cmd in\n"
     "        set|rm|get|list|log|plan|apply|status|maint|ready|replace|bind|versions|diff|drift|revoke|agents)\n"

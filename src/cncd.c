@@ -1,7 +1,7 @@
 /* cncd.c - the agent on every node
  *
  *   cncd enroll ADDR TOKEN   bind this node to the controller, once, with the token "cnc enroll" printed
- *   cncd run [--once]        stay connected: report facts, answer the controller; reconnects with backoff
+ *   cncd run [--once] [-d]   stay connected: report facts, answer the controller; reconnects with backoff
  *   cncd get ADDR            a value, resolved by the controller (any node's)
  *   cncd complete WORD       completion candidates for an address, from the controller
  *   cncd facts               the facts this node reports
@@ -26,6 +26,7 @@
 #define _GNU_SOURCE
 #include "agents.h"
 #include "conn.h"
+#include "daemon.h"
 #include "io.h"
 #include "gz.h"
 #include "logread.h"
@@ -68,7 +69,9 @@ static const char *usage_text =
     "usage: cncd COMMAND [ARGS]\n"
     "\n"
     "  enroll ADDR TOKEN    bind this node to the controller with the line 'cnc enroll' printed\n"
-    "  run [--once]         stay connected to the controller (--once: report facts and exit)\n"
+    "  run [--once] [-d]    stay connected to the controller (--once: report facts and exit;\n"
+    "                       -d: in the background, logging to the systemd journal if there is\n"
+    "                       one, else to /var/log/cncd.log)\n"
     "  get ADDR             a value from the controller, like 'cnc get' there\n"
     "  complete WORD        completion candidates for an address\n"
     "  facts                the facts this node reports\n"
@@ -2203,10 +2206,33 @@ fail:
 static int cmd_run(int argc, char **argv)
 {
     controller_t ctl;
-    int once = argc > 2 && !strcmp(argv[2], "--once");
+    int once = 0, bg = 0;
     unsigned backoff = 1;
 
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--once"))
+            once = 1;
+        else if (!strcmp(argv[i], "-d") || !strcmp(argv[i], "--daemon"))
+            bg = 1;
+        else
+            die("usage: cncd run [--once] [-d]");
+    }
+    if (once && bg)
+        die("run: --once and -d do not go together");
     controller_load(&ctl);
+    if (bg) {
+        /* daemonize() moves to "/": the directories from the environment become absolute */
+        const char *vars[] = {"CNCD_HOME", "CNCD_ROOT"};
+        for (int i = 0; i < 2; i++) {
+            const char *v = getenv(vars[i]);
+            char *abs = v && *v ? realpath(v, NULL) : NULL;
+            if (abs)
+                setenv(vars[i], abs, 1);
+            free(abs);
+        }
+        daemonize("cncd", "/var/log/cncd.log");
+        fprintf(stderr, "cncd: started in the background, connecting to %s\n", ctl.addr);
+    }
     for (;;) {
         char *err = NULL;
         time_t start = time(NULL);
@@ -2436,7 +2462,7 @@ static const char *bash_completion =
     "            local IFS=$'\\n'\n"
     "            COMPREPLY=($(timeout 1 cncd complete \"$cur\" 2>/dev/null))\n"
     "            [[ ${#COMPREPLY[@]} -eq 1 && ${COMPREPLY[0]} == *[.[] ]] && compopt -o nospace ;;\n"
-    "        run) COMPREPLY=($(compgen -W '--once' -- \"$cur\")) ;;\n"
+    "        run) COMPREPLY=($(compgen -W '--once -d --daemon' -- \"$cur\")) ;;\n"
     "    esac\n"
     "}\n"
     "complete -F _cncd cncd\n";

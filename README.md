@@ -117,13 +117,13 @@ protocol (Noise over TCP, port 7531), never over SSH.
 ```sh
 # on the controller
 cnc set prod.cnc.controller 10.0.0.1:7531 -i   # where agents reach it (else this host's name)
-cnc serve &                                     # or as a service
+cnc serve -d                                    # in the background (or as a service)
 cnc enroll app app-4 --role slave -i            # adds the node if it is new, prints:
 #   cncd enroll 10.0.0.1:7531 3f9a...           # a one-time token, valid 15 minutes
 
 # on app-4
 cncd enroll 10.0.0.1:7531 3f9a...               # binds this node's key to app[3]
-cncd run                                        # stays connected; reports facts
+cncd run -d                                     # stays connected, in the background; reports facts
 cncd get app[master].net.vpc.addr               # any value, resolved by the controller
 source <(cncd --bash-completion)                # completion on the node, from the controller
 ```
@@ -157,6 +157,12 @@ does not apply the change, such as a new port). If a reload fails, the old
 files go back. Either way the result is in the log, and what did not apply
 stays pending in `cnc status`. `cnc apply` needs `cnc serve` running: it hands
 the agent its work over `$CNC_HOME/<cluster>/serve.sock`.
+
+`cnc serve` logs one line per event, `[time] [who] what`, to stderr. With
+`-d` it forks into the background once its port is open, and the same lines
+(no colors) go to the systemd journal when there is one (`journalctl -t cnc`,
+failures at priority err), else they are appended to `/var/log/cnc.log`. `cncd run -d` does the same with
+its own lines: the journal as `cncd`, else `/var/log/cncd.log`.
 
 `cnc serve` runs one libtp task per connection on a few threads. A task
 waiting on its socket is suspended and its thread runs other tasks, so idle

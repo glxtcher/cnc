@@ -12,6 +12,7 @@
 #include "serve.h"
 #include "agents.h"
 #include "conn.h"
+#include "daemon.h"
 #include "ctl.h"
 #include "io.h"
 #include "journal.h"
@@ -72,6 +73,7 @@ typedef struct {
  */
 static char *events_path;
 static pthread_mutex_t events_lock = PTHREAD_MUTEX_INITIALIZER;
+static int log_levels; /* stderr is a journal stream that reads "<N>" priority prefixes */
 
 static void vlog(int failed, const char *who, const char *fmt, va_list ap)
 {
@@ -86,7 +88,7 @@ static void vlog(int failed, const char *who, const char *fmt, va_list ap)
     for (char *p = line; *p; p++)
         if (*p == '\t' || *p == '\n')
             *p = ' ';
-    fprintf(stderr, "[%s] [%s] %s\n", ts, who, line);
+    fprintf(stderr, "%s[%s] [%s] %s\n", log_levels ? (failed ? "<3>" : "<6>") : "", ts, who, line);
     if (!events_path)
         return;
     pthread_mutex_lock(&events_lock);
@@ -1606,13 +1608,20 @@ static int listen_on(const char *spec, char **err, char *shown, size_t shown_n)
     return fd;
 }
 
-int serve_main(const char *store, const char *cluster, const char *listen_spec, const char *version)
+int serve_main(const char *store, const char *cluster, const char *listen_spec, const char *version, int bg)
 {
     server_t srv = {0};
     threadpool_config_t cfg = threadpool_config_default();
     char *err = NULL, shown[96], kh[65];
     task_t *t;
 
+    if (bg) {
+        /* chdir("/") in daemonize(): every path from here on is absolute */
+        char *abs = realpath(store, NULL);
+        if (!abs)
+            die("%s: %s", store, strerror(errno));
+        store = abs;
+    }
     srv.store = store;
     events_path = xasprintf("%s/events", store);
     srv.cluster = cluster;
@@ -1625,6 +1634,15 @@ int serve_main(const char *store, const char *cluster, const char *listen_spec, 
     srv.lfd = listen_on(listen_spec, &err, shown, sizeof shown);
     if (srv.lfd < 0)
         die("%s", err);
+    hex_encode(srv.pub, 32, kh);
+    printf("cnc serve: cluster %s on %s, controller key %.16s\n", cluster, shown, kh);
+    fflush(stdout);
+    /* forked before any thread starts, and after what can fail at the start
+     * (the key, the port) has been reported on the terminal */
+    if (bg) {
+        log_levels = daemonize("cnc", "/var/log/cnc.log");
+        logmsg("serve", "started in the background, cluster %s on %s, controller key %.16s", cluster, shown, kh);
+    }
     signal(SIGPIPE, SIG_IGN);
     if (io_reactor_start() < 0)
         die("cannot start: %s", strerror(errno));
@@ -1632,9 +1650,6 @@ int serve_main(const char *store, const char *cluster, const char *listen_spec, 
     pool = threadpool_create(&cfg);
     if (!pool)
         die("cannot start the thread pool");
-    hex_encode(srv.pub, 32, kh);
-    printf("cnc serve: cluster %s on %s, controller key %.16s\n", cluster, shown, kh);
-    fflush(stdout);
     {
         int cfd = ctl_listen(store, &err);
         task_t *ct;
