@@ -1,10 +1,13 @@
-/* http.c - a small HTTP/1.1 client (see http.h) */
+/* http.c - a small HTTP/1.1 client, with TLS through a dlopen'd libssl (see http.h) */
 #define _GNU_SOURCE
 #include "http.h"
 #include "io.h"
 #include "util.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
+#include <dlfcn.h>
+#include <pthread.h>
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -32,15 +35,206 @@ static int left(long long deadline)
     return l > 0 ? (int)l : 0;
 }
 
-int http_parse_url(const char *url, char **host, char **port, char **path, char **err)
+typedef struct {
+    int fd;
+    void *ctx, *ssl; /* SSL_CTX, SSL: with TLS */
+} hconn_t;
+
+/* ---- TLS: OpenSSL's libssl, opened with dlopen when an https:// URL needs it ----
+ *
+ * The node and the controller need no TLS library to build or run; without
+ * libssl an https:// URL fails with a clear error. Certificates are checked
+ * against the system's store (or CNC_CA_FILE), and the name or address in the
+ * URL against the certificate.
+ */
+typedef struct ssl_st SSL;
+typedef struct ssl_ctx_st SSL_CTX;
+
+static struct {
+    int tried, ok;
+    char err[256];
+    const void *(*TLS_client_method)(void);
+    SSL_CTX *(*SSL_CTX_new)(const void *);
+    void (*SSL_CTX_free)(SSL_CTX *);
+    int (*SSL_CTX_set_default_verify_paths)(SSL_CTX *);
+    int (*SSL_CTX_load_verify_locations)(SSL_CTX *, const char *, const char *);
+    void (*SSL_CTX_set_verify)(SSL_CTX *, int, void *);
+    long (*SSL_CTX_ctrl)(SSL_CTX *, int, long, void *);
+    SSL *(*SSL_new)(SSL_CTX *);
+    void (*SSL_free)(SSL *);
+    int (*SSL_set_fd)(SSL *, int);
+    long (*SSL_ctrl)(SSL *, int, long, void *);
+    int (*SSL_set1_host)(SSL *, const char *);
+    void *(*SSL_get0_param)(SSL *);
+    int (*X509_VERIFY_PARAM_set1_ip_asc)(void *, const char *);
+    int (*SSL_connect)(SSL *);
+    int (*SSL_read)(SSL *, void *, int);
+    int (*SSL_write)(SSL *, const void *, int);
+    int (*SSL_get_error)(const SSL *, int);
+    int (*SSL_shutdown)(SSL *);
+    long (*SSL_get_verify_result)(const SSL *);
+    const char *(*X509_verify_cert_error_string)(long);
+    unsigned long (*ERR_get_error)(void);
+    void (*ERR_error_string_n)(unsigned long, char *, size_t);
+} ossl;
+
+static pthread_mutex_t ossl_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#define SSL_ERROR_WANT_READ 2
+#define SSL_ERROR_WANT_WRITE 3
+#define SSL_ERROR_SYSCALL 5
+#define SSL_ERROR_ZERO_RETURN 6
+#define SSL_VERIFY_PEER 1
+#define SSL_CTRL_SET_TLSEXT_HOSTNAME 55
+#define SSL_CTRL_SET_MIN_PROTO_VERSION 123
+#define TLS1_2_VERSION 0x0303
+
+static int ossl_load(char **err)
+{
+    pthread_mutex_lock(&ossl_lock);
+    if (!ossl.tried) {
+        const char *names[] = {"libssl.so.3", "libssl.so", NULL};
+        void *h = NULL;
+        ossl.tried = 1;
+        for (int i = 0; names[i] && !h; i++)
+            h = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+        if (!h) {
+            snprintf(ossl.err, sizeof ossl.err, "https needs OpenSSL's libssl (libssl.so.3), which is not installed");
+        } else {
+#define SYM(n)                                                                                                   \
+    if (!(*(void **)&ossl.n = dlsym(h, #n))) {                                                                   \
+        snprintf(ossl.err, sizeof ossl.err, "libssl has no %s: https needs OpenSSL 1.1 or later", #n);          \
+        goto done;                                                                                               \
+    }
+            SYM(TLS_client_method)
+            SYM(SSL_CTX_new)
+            SYM(SSL_CTX_free)
+            SYM(SSL_CTX_set_default_verify_paths)
+            SYM(SSL_CTX_load_verify_locations)
+            SYM(SSL_CTX_set_verify)
+            SYM(SSL_CTX_ctrl)
+            SYM(SSL_new)
+            SYM(SSL_free)
+            SYM(SSL_set_fd)
+            SYM(SSL_ctrl)
+            SYM(SSL_set1_host)
+            SYM(SSL_get0_param)
+            SYM(X509_VERIFY_PARAM_set1_ip_asc)
+            SYM(SSL_connect)
+            SYM(SSL_read)
+            SYM(SSL_write)
+            SYM(SSL_get_error)
+            SYM(SSL_shutdown)
+            SYM(SSL_get_verify_result)
+            SYM(X509_verify_cert_error_string)
+            SYM(ERR_get_error)
+            SYM(ERR_error_string_n)
+#undef SYM
+            ossl.ok = 1;
+        }
+    }
+done:
+    pthread_mutex_unlock(&ossl_lock);
+    if (!ossl.ok)
+        *err = xstrdup(ossl.err);
+    return ossl.ok ? 0 : -1;
+}
+
+static char *ossl_why(SSL *ssl, const char *what)
+{
+    long v = ossl.SSL_get_verify_result(ssl);
+    unsigned long e = ossl.ERR_get_error();
+    char buf[256];
+    if (v != 0)
+        return xasprintf("%s: certificate verify failed: %s", what, ossl.X509_verify_cert_error_string(v));
+    if (e) {
+        ossl.ERR_error_string_n(e, buf, sizeof buf);
+        return xasprintf("%s: %s", what, buf);
+    }
+    return xasprintf("%s: %s", what, errno ? strerror(errno) : "the connection closed");
+}
+
+/* one wait for whatever OpenSSL needs; 0 to try again, -1 timed out */
+static int ossl_wait(hconn_t *c, int r, long long deadline)
+{
+    int e = ossl.SSL_get_error(c->ssl, r);
+    if (e == SSL_ERROR_WANT_READ)
+        return io_wait(c->fd, POLLIN, left(deadline));
+    if (e == SSL_ERROR_WANT_WRITE)
+        return io_wait(c->fd, POLLOUT, left(deadline));
+    return -2;
+}
+
+static int is_ip(const char *h)
+{
+    struct in6_addr a6;
+    struct in_addr a4;
+    return inet_pton(AF_INET, h, &a4) == 1 || inet_pton(AF_INET6, h, &a6) == 1;
+}
+
+static int tls_start(hconn_t *c, const char *host, long long deadline, char **err)
+{
+    const char *ca = getenv("CNC_CA_FILE");
+    int r;
+    if (ossl_load(err) < 0)
+        return -1;
+    c->ctx = ossl.SSL_CTX_new(ossl.TLS_client_method());
+    if (!c->ctx) {
+        *err = xstrdup("cannot start TLS");
+        return -1;
+    }
+    ossl.SSL_CTX_ctrl(c->ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, NULL);
+    ossl.SSL_CTX_set_verify(c->ctx, SSL_VERIFY_PEER, NULL);
+    if (ca && *ca ? ossl.SSL_CTX_load_verify_locations(c->ctx, ca, NULL) != 1
+                  : ossl.SSL_CTX_set_default_verify_paths(c->ctx) != 1) {
+        *err = xasprintf("cannot load the certificates to check against%s%s", ca && *ca ? " from " : "",
+                         ca && *ca ? ca : "");
+        return -1;
+    }
+    c->ssl = ossl.SSL_new(c->ctx);
+    if (!c->ssl || ossl.SSL_set_fd(c->ssl, c->fd) != 1) {
+        *err = xstrdup("cannot start TLS");
+        return -1;
+    }
+    if (is_ip(host)) {
+        ossl.X509_VERIFY_PARAM_set1_ip_asc(ossl.SSL_get0_param(c->ssl), host);
+    } else {
+        ossl.SSL_ctrl(c->ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, (void *)host);
+        ossl.SSL_set1_host(c->ssl, host);
+    }
+    for (;;) {
+        errno = 0;
+        r = ossl.SSL_connect(c->ssl);
+        if (r == 1)
+            return 0;
+        r = ossl_wait(c, r, deadline);
+        if (r == -1) {
+            *err = xasprintf("TLS with %s: timed out", host);
+            return -1;
+        }
+        if (r < 0) {
+            char *w = xasprintf("TLS with %s", host);
+            *err = ossl_why(c->ssl, w);
+            free(w);
+            return -1;
+        }
+    }
+}
+
+int http_parse_url(const char *url, int *tls, char **host, char **port, char **path, char **err)
 {
     const char *p, *hs, *he, *slash;
     *host = *port = *path = NULL;
-    if (strncasecmp(url, "http://", 7)) {
-        *err = xasprintf("%s: only http:// URLs", url);
+    if (!strncasecmp(url, "http://", 7)) {
+        *tls = 0;
+        p = url + 7;
+    } else if (!strncasecmp(url, "https://", 8)) {
+        *tls = 1;
+        p = url + 8;
+    } else {
+        *err = xasprintf("%s: only http:// and https:// URLs", url);
         return -1;
     }
-    p = url + 7;
     slash = p + strcspn(p, "/?#");
     if (memchr(p, '@', (size_t)(slash - p))) {
         *err = xasprintf("%s: no user or password in the URL", url);
@@ -76,7 +270,7 @@ int http_parse_url(const char *url, char **host, char **port, char **path, char 
         *err = xasprintf("%s: bad host", url);
         return -1;
     } else {
-        *port = xstrdup("80");
+        *port = xstrdup(*tls ? "443" : "80");
     }
     *host = xstrndup(hs, (size_t)(he - hs));
     if (*slash == '/')
@@ -246,17 +440,31 @@ static int dial(const char *host, const char *port, long long deadline, char **e
     return fd;
 }
 
-static int send_all(int fd, const char *p, size_t n, long long deadline)
+static int hc_send(hconn_t *c, const char *p, size_t n, long long deadline)
 {
     while (n) {
-        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
+        if (c->ssl) {
+            int w = ossl.SSL_write(c->ssl, p, n > 1 << 30 ? 1 << 30 : (int)n), r;
+            if (w > 0) {
+                p += w;
+                n -= (size_t)w;
+                continue;
+            }
+            r = ossl_wait(c, w, deadline);
+            if (r == -2)
+                errno = EPIPE;
+            if (r < 0)
+                return -1;
+            continue;
+        }
+        ssize_t w = send(c->fd, p, n, MSG_NOSIGNAL);
         if (w > 0) {
             p += w;
             n -= (size_t)w;
         } else if (w < 0 && errno == EINTR) {
             continue;
         } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (io_wait(fd, POLLOUT, left(deadline)) < 0)
+            if (io_wait(c->fd, POLLOUT, left(deadline)) < 0)
                 return -1;
         } else {
             return -1;
@@ -265,34 +473,76 @@ static int send_all(int fd, const char *p, size_t n, long long deadline)
     return 0;
 }
 
+/* like recv: >0 bytes, 0 the end, -1 with errno (EAGAIN: wait first, as *want says) */
+static ssize_t hc_recv(hconn_t *c, char *buf, size_t n, short *want)
+{
+    *want = POLLIN;
+    if (c->ssl) {
+        int r = ossl.SSL_read(c->ssl, buf, (int)n), e;
+        if (r > 0)
+            return r;
+        e = ossl.SSL_get_error(c->ssl, r);
+        if (e == SSL_ERROR_ZERO_RETURN || (e == SSL_ERROR_SYSCALL && r == 0))
+            return 0; /* a server that closes without close_notify: HTTP's lengths tell a cut */
+        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+            *want = e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+            errno = EAGAIN;
+            return -1;
+        }
+        errno = EPROTO;
+        return -1;
+    }
+    return recv(c->fd, buf, n, 0);
+}
+
+static void hc_close(hconn_t *c)
+{
+    if (c->ssl) {
+        ossl.SSL_shutdown(c->ssl);
+        ossl.SSL_free(c->ssl);
+    }
+    if (c->ctx)
+        ossl.SSL_CTX_free(c->ctx);
+    if (c->fd >= 0)
+        close(c->fd);
+    memset(c, 0, sizeof *c);
+    c->fd = -1;
+}
+
 int http_request(const char *method, const char *url, const char *headers, const void *body, size_t blen,
                  int timeout_ms, http_resp_t *r, char **err)
 {
     char *host = NULL, *port = NULL, *path = NULL, buf[16384];
     long long deadline = mono_ms() + timeout_ms;
     sb_t req = {0}, in = {0};
-    int fd, rc = -1;
+    hconn_t c = {-1, NULL, NULL};
+    int rc = -1, tls;
+    const char *defport;
 
     memset(r, 0, sizeof *r);
-    if (http_parse_url(url, &host, &port, &path, err) < 0)
+    if (http_parse_url(url, &tls, &host, &port, &path, err) < 0)
         return -1;
-    fd = dial(host, port, deadline, err);
-    if (fd < 0)
+    defport = tls ? "443" : "80";
+    c.fd = dial(host, port, deadline, err);
+    if (c.fd < 0)
+        goto out;
+    if (tls && tls_start(&c, host, deadline, err) < 0)
         goto out;
     sb_addf(&req, "%s %s HTTP/1.1\r\nHost: %s%s%s%s%s\r\nUser-Agent: cnc\r\nConnection: close\r\n", method, path,
-            strchr(host, ':') ? "[" : "", host, strchr(host, ':') ? "]" : "", strcmp(port, "80") ? ":" : "",
-            strcmp(port, "80") ? port : "");
+            strchr(host, ':') ? "[" : "", host, strchr(host, ':') ? "]" : "", strcmp(port, defport) ? ":" : "",
+            strcmp(port, defport) ? port : "");
     if (body || strcmp(method, "GET"))
         sb_addf(&req, "Content-Length: %zu\r\n", blen);
     if (headers)
         sb_add(&req, headers);
     sb_add(&req, "\r\n");
-    if (send_all(fd, req.s, req.len, deadline) < 0 || (blen && send_all(fd, body, blen, deadline) < 0)) {
+    if (hc_send(&c, req.s, req.len, deadline) < 0 || (blen && hc_send(&c, body, blen, deadline) < 0)) {
         *err = xasprintf("%s: %s", url, errno == ETIMEDOUT ? "timed out" : strerror(errno));
         goto out;
     }
     for (;;) {
-        ssize_t n = recv(fd, buf, sizeof buf, 0);
+        short want;
+        ssize_t n = hc_recv(&c, buf, sizeof buf, &want);
         if (n > 0) {
             if (in.len < HTTP_MAX)
                 sb_addn(&in, buf, (size_t)n);
@@ -319,7 +569,7 @@ int http_request(const char *method, const char *url, const char *headers, const
         } else if (errno == EINTR) {
             continue;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            if (io_wait(fd, POLLIN, left(deadline)) < 0) {
+            if (io_wait(c.fd, want, left(deadline)) < 0) {
                 *err = xasprintf("%s: no answer within %d ms", url, timeout_ms);
                 goto out;
             }
@@ -346,8 +596,7 @@ int http_request(const char *method, const char *url, const char *headers, const
     }
     rc = 0;
 out:
-    if (fd >= 0)
-        close(fd);
+    hc_close(&c);
     sb_free(&req);
     sb_free(&in);
     free(host);

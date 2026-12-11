@@ -14,7 +14,7 @@
 
 /* what goes in: single files, and directories taken whole */
 static const char *const FILES[] = {"journal", "keys/controller.key", "keys/controller.pub", "events.1", "events"};
-static const char *const DIRS[] = {"agents", "nodes", "blobs"};
+static const char *const DIRS[] = {"agents", "nodes", "blobs", "secrets"};
 
 static int add_file(sb_t *b, const char *dir, const char *rel, int *nfiles, char **err)
 {
@@ -115,7 +115,7 @@ fail:
 /* a path cnc keeps in a store: one of FILES, or plain names under DIRS or snapshots/ */
 static int path_ok(const char *p)
 {
-    const char *const tops[] = {"agents/", "nodes/", "blobs/", "snapshots/"};
+    const char *const tops[] = {"agents/", "nodes/", "blobs/", "secrets/", "snapshots/"};
     int under = 0;
     for (size_t i = 0; i < sizeof FILES / sizeof *FILES; i++)
         if (!strcmp(p, FILES[i]))

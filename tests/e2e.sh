@@ -15,7 +15,8 @@ server=
 agent=
 hap=
 web=
-trap '[ -n "$hap" ] && kill $hap 2>/dev/null; [ -n "$web" ] && kill $web 2>/dev/null; [ -n "$agent" ] && kill $agent 2>/dev/null; [ -n "$server" ] && kill $server 2>/dev/null; rm -rf "$CNC_HOME"' EXIT
+hook=
+trap '[ -n "$hap" ] && kill $hap 2>/dev/null; [ -n "$web" ] && kill $web 2>/dev/null; [ -n "$hook" ] && kill $hook 2>/dev/null; [ -n "$agent" ] && kill $agent 2>/dev/null; [ -n "$server" ] && kill $server 2>/dev/null; rm -rf "$CNC_HOME"' EXIT
 
 pass=0
 fail=0
@@ -580,8 +581,8 @@ token=$(printf '%s\n' "$out" | awk '$1 == "cncd" && $2 == "enroll" {print $4}')
 f set web[0].hw.ram 8G -i >/dev/null
 
 # started directly, not through f(): $! must be the server itself, or kill misses it
-# checks every 300 ms, and an agent silent after 2.5 s
-CNC_MON_TICK_MS=300 CNC_MON_SILENT_MS=2500 "$CNC" -c farm serve --listen 127.0.0.1:0 >"$CNC_HOME/serve.out" 2>"$CNC_HOME/serve.log" &
+# checks every 300 ms, an agent silent after 2.5 s; alerts grouped within 1 s, tried again after 300 ms
+CNC_MON_TICK_MS=300 CNC_MON_SILENT_MS=2500 CNC_MON_GROUP_MS=1000 CNC_MON_RETRY_MS=300 CNC_MON_QUEUE_MS=200 "$CNC" -c farm serve --listen 127.0.0.1:0 >"$CNC_HOME/serve.out" 2>"$CNC_HOME/serve.log" &
 server=$!
 port=
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -1013,6 +1014,22 @@ web=$!
         db.mon.check[mem].crit db.mon.check[nginx].svc db.mon.check[health].http db.mon.check[health].expect
         db.mon.check[down].http db.mon.check[port].tcp db.mon.check[raid].cmd db.mon.check[raid].every
         db.mon.check[backends].haproxy db.mon.check[backends].every db.mon.check[bad].tcp"
+    # alerts: a webhook, signed with a secret that is not in the journal
+    python3 "$(dirname "$0")/fake_hook.py" "$CNC_HOME/hook.log" >"$CNC_HOME/hook.port" &
+    hook=$!
+    wait_for "$CNC_HOME/hook.port" "[0-9]" || bad "test hook did not start"
+    hport=$(cat "$CNC_HOME/hook.port")
+    contains "secret set" "use it as @secret:ops" sh -c "echo s3cret | \"$CNC\" -c farm secret set ops"
+    expect "secret list" "ops" f secret list
+    expect "secret mode" "600" stat -c %a "$CNC_HOME/farm/secrets/ops"
+    contains "secret in backups" "secrets/ops	600" f backup -
+    case $(cat "$CNC_HOME/farm/journal") in *s3cret*) bad "the secret is in the journal" ;; *) ok ;; esac
+    f set 'farm.mon.notify[ops].webhook' "http://127.0.0.1:$hport/hook/T0K3N" -i >/dev/null
+    f set 'farm.mon.notify[ops].secret' @secret:ops -i >/dev/null
+    f set 'farm.mon.notify[ops].on' crit,recover -i >/dev/null
+    f set 'db.mon.for' 0s -i >/dev/null
+    f set 'farm.mon.notify[leak].webhook' "http://127.0.0.1:$hport/leak" -i >/dev/null
+    f set 'farm.mon.notify[leak].secret' hunter2 -i >/dev/null
     f set 'db.mon.check[root].disk' / -i >/dev/null
     f set 'db.mon.check[root].warn' 0% -i >/dev/null
     f set 'db.mon.check[mem].mem' yes -i >/dev/null
@@ -1028,7 +1045,7 @@ web=$!
     f set 'db.mon.check[backends].haproxy' 'app down > 0' -i >/dev/null
     f set 'db.mon.check[backends].every' 1s -i >/dev/null
     f set 'db.mon.check[bad].tcp' nohost -i >/dev/null
-    for i in $(seq 1 50); do f mon db 2>/dev/null | grep -q backends && break; sleep 0.2; done
+    for i in $(seq 1 50); do f mon db 2>/dev/null | grep -q backends && f mon db | grep -q 'bad setting' && break; sleep 0.2; done
     out=$(f mon db 2>&1)
     case $out in
     "NODE "*"farm.db[0]"*"db-1"*"down"*"crit"*"HTTP 503 in "*"expected below 400"*) ok ;;
@@ -1058,6 +1075,31 @@ web=$!
     for i in $(seq 1 50); do f mon db --failed | grep -q raid && break; sleep 0.2; done
     contains "mon: a check went crit" "RAID degraded" sh -c "\"$CNC\" -c farm mon db --failed | grep ' raid ' | grep crit"
     contains "mon: change logged" "check raid: ok -> crit (RAID degraded)" f logs db[0] --failed
+    # the alert: posted, grouped, signed; the URL's path kept out of the logs
+    for i in $(seq 1 50); do grep -q 'raid ok -> crit' "$CNC_HOME/hook.log" 2>/dev/null && break; sleep 0.2; done
+    contains "alert posted" "raid ok -> crit (RAID degraded)" cat "$CNC_HOME/hook.log"
+    expect "alert signed, fresh, JSON" "ok" python3 -c "
+import hashlib, hmac, json, sys, time
+for l in open(sys.argv[1]):
+    r = json.loads(l)
+    if 'raid ok -> crit' not in r['body']:
+        continue
+    want = 'sha256=' + hmac.new(b's3cret', (r['ts'] + '.' + r['body']).encode(), hashlib.sha256).hexdigest()
+    b = json.loads(r['body'])
+    a = [x for x in b['alerts'] if x['check'] == 'raid'][0]
+    assert r['sig'] == want, 'signature'
+    assert r['ctype'] == 'application/json' and r['path'] == '/hook/T0K3N'
+    assert abs(int(r['ts']) - time.time() * 1000) < 60000
+    assert b['cluster'] == 'farm' and a['node'] == 'farm.db[0]' and a['host'] == 'db-1' and a['to'] == 'crit'
+    print('ok')
+    break" "$CNC_HOME/hook.log"
+    case $(cat "$CNC_HOME/hook.log") in *'"check": "root"'*) bad "a warn went to a crit,recover hook" ;; *) ok ;; esac
+    contains "alert in the event log" "alert: check raid ok -> crit, to ops" f logs db[0]
+    contains "posted in the event log" "posted " f logs ops
+    case $(f logs; f alerts) in *T0K3N*) bad "the hook's path is in the logs" ;; *) ok ;; esac
+    contains "a secret in a setting is refused" "notifier leak: secret takes @secret:NAME" f logs --failed
+    contains "alerts: lately" "posted" f alerts
+    jexpect "json alerts" "posted" "d[-1]['status']" f alerts -o json
     echo "RAID ok" >"$CNC_HOME/raid"
     echo 1 >"$CNC_HOME/raid.rc"
     for i in $(seq 1 50); do f mon db --failed | grep ' raid ' | grep -q warn && break; sleep 0.2; done
@@ -1076,6 +1118,70 @@ s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b'set serve
     # the agent gives no checks to apply: they are cnc's own settings
     case $(f plan db) in *mon.check*) bad "checks in the plan" ;; *) ok ;; esac
     [ -f "$CNC_HOME/farm/alerts/state" ] && ok || bad "no alerts/state"
+    # a hook that fails: kept in the queue and tried again, then posted
+    touch "$CNC_HOME/hook.log.fail"
+    echo "RAID ok" >"$CNC_HOME/raid"
+    echo 0 >"$CNC_HOME/raid.rc"
+    for i in $(seq 1 50); do f alerts | grep -q 'raid warn -> ok' && f alerts | grep -q 'last: HTTP 500' && break; sleep 0.2; done
+    contains "alerts: queued with the error" "[ops] to http://127.0.0.1:$hport, " f alerts
+    contains "alerts: what is queued" "db[0] raid warn -> ok (RAID ok)" f alerts
+    contains "alerts: the failure" "last: HTTP 500: nope" f alerts
+    jexpect "json alerts: queued" "queued" "d[0]['status']" f alerts -o json
+    contains "failure logged" "failed (try " f logs ops --failed
+    rm -f "$CNC_HOME/hook.log.fail"
+    for i in $(seq 1 50); do grep -q 'raid warn -> ok' "$CNC_HOME/hook.log" && break; sleep 0.2; done
+    contains "posted after failing" "raid warn -> ok" cat "$CNC_HOME/hook.log"
+    contains "queue empty" "queued: none" f alerts
+    # silent while in maintenance or a rolling apply; once ready, what still holds is posted
+    n0=$(wc -l <"$CNC_HOME/hook.log")
+    mkdir -p "$CNC_HOME/farm/alerts/quiet"
+    echo "$(($(date +%s) * 1000 + 600000)) rolling apply" >"$CNC_HOME/farm/alerts/quiet/db[0]"
+    echo 2 >"$CNC_HOME/raid.rc"
+    for i in $(seq 1 50); do f mon db --failed | grep -q ' raid ' && break; sleep 0.2; done
+    sleep 1
+    expect "quiet during a rolling apply" "$n0" sh -c "wc -l <\"$CNC_HOME/hook.log\""
+    rm -f "$CNC_HOME/farm/alerts/quiet/db[0]"
+    for i in $(seq 1 50); do [ "$(wc -l <"$CNC_HOME/hook.log")" -gt "$n0" ] && break; sleep 0.2; done
+    contains "posted once the batch is done" "raid ok -> crit" sh -c "tail -1 \"$CNC_HOME/hook.log\""
+    echo 0 >"$CNC_HOME/raid.rc"
+    for i in $(seq 1 50); do grep -q 'raid crit -> ok' "$CNC_HOME/hook.log" && break; sleep 0.2; done
+    f maint db[0] -i >/dev/null 2>&1
+    n0=$(wc -l <"$CNC_HOME/hook.log")
+    echo 2 >"$CNC_HOME/raid.rc"
+    for i in $(seq 1 50); do f mon db --failed | grep -q ' raid ' && break; sleep 0.2; done
+    sleep 1
+    expect "quiet in maintenance" "$n0" sh -c "wc -l <\"$CNC_HOME/hook.log\""
+    f ready db[0] -i >/dev/null 2>&1
+    for i in $(seq 1 50); do [ "$(wc -l <"$CNC_HOME/hook.log")" -gt "$n0" ] && break; sleep 0.2; done
+    contains "posted once ready" "raid ok -> crit" sh -c "tail -1 \"$CNC_HOME/hook.log\""
+    # a test alert, now, from the command line
+    contains "mon test" "posted a test alert for farm.db[0] to http://127.0.0.1:$hport (HTTP 200), signed" f mon test ops db
+    contains "mon test posted" "a test alert from cnc mon test" sh -c "tail -1 \"$CNC_HOME/hook.log\""
+    contains "mon test: a bad notifier" "mon.notify[leak]: secret takes" f mon test leak
+    contains "mon test: none" "no node has mon.notify[nope]" f mon test nope
+    # https: the certificate is checked
+    if command -v openssl >/dev/null 2>&1 && openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost \
+        -addext "subjectAltName=IP:127.0.0.1" -keyout "$CNC_HOME/key.pem" -out "$CNC_HOME/cert.pem" >/dev/null 2>&1; then
+        python3 "$(dirname "$0")/fake_hook.py" "$CNC_HOME/tls.log" "$CNC_HOME/cert.pem" "$CNC_HOME/key.pem" >"$CNC_HOME/tls.port" &
+        tlshook=$!
+        wait_for "$CNC_HOME/tls.port" "[0-9]" || bad "tls hook did not start"
+        f set 'farm.mon.notify[tls].webhook' "https://127.0.0.1:$(cat "$CNC_HOME/tls.port")/" -i >/dev/null
+        contains "https: an unknown certificate is refused" "certificate verify failed" f mon test tls db
+        contains "https: a known one works" "(HTTP 200)" env CNC_CA_FILE="$CNC_HOME/cert.pem" "$CNC" -c farm mon test tls db
+        contains "https posted" "a test alert from cnc mon test" cat "$CNC_HOME/tls.log"
+        f rm 'farm.mon.notify[tls].webhook' -i >/dev/null
+        kill $tlshook 2>/dev/null
+        wait $tlshook 2>/dev/null
+    else
+        echo "e2e: no openssl, https not tested" >&2
+    fi
+    for k in 'farm.mon.notify[ops].webhook' 'farm.mon.notify[ops].secret' 'farm.mon.notify[ops].on' db.mon.for \
+        'farm.mon.notify[leak].webhook' 'farm.mon.notify[leak].secret'; do
+        f rm "$k" -i >/dev/null
+    done
+    kill $hook 2>/dev/null
+    wait $hook 2>/dev/null
+    hook=
     for k in $mon_keys; do
         [ "$k" = 'db.mon.check[down].http' ] || f rm "$k" -i >/dev/null
     done

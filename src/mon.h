@@ -48,7 +48,32 @@ typedef struct {
     char *name, *kind, *target;
     char *warn, *crit, *expect; /* "" when not set and the kind has no default */
     int every_ms, timeout_ms;
+    int64_t for_ms;             /* how long a state must hold before it alerts; -1: mon.for's (not sent) */
 } moncheck_t;
+
+/* mon.notify[NAME]: where alerts go
+ *   webhook = URL        http:// or https://, a POST of JSON
+ *   on = warn, crit, recover   which changes it gets (default all three)
+ *   secret = @secret:NAME      signs each post (X-Cnc-Signature); the value is in $store/secrets/NAME
+ *   format = json        the only one yet
+ * mon.for = 2m           how long a state must hold before it alerts (a check's own "for" wins)
+ */
+enum { MON_ON_WARN = 1, MON_ON_CRIT = 2, MON_ON_RECOVER = 4 };
+
+typedef struct {
+    char *name, *url, *secret, *format; /* secret: the NAME of @secret:NAME, or "" */
+    int on;
+} monnotify_t;
+
+#define MON_FOR_MS 120000
+
+int mon_notifies(const kvlist_t *st, monnotify_t **out, strv_t *bad);
+void mon_notifies_free(monnotify_t *v, int n);
+/* mon.for of a node: MON_FOR_MS when not set or bad */
+int64_t mon_for_default(const kvlist_t *st);
+/* does a change from one state to another go to this notifier */
+int mon_notify_wants(const monnotify_t *n, int from, int to);
+int mon_secret_name_ok(const char *s);
 
 /* a node's checks from its settings, by name; each bad one goes to *bad as "NAME\tWHY" */
 int mon_checks(const kvlist_t *st, moncheck_t **out, strv_t *bad);
@@ -71,12 +96,14 @@ int mon_haproxy_parse(const char *target, char **backend, int *at_least);
 const char *mon_state_name(int s);
 int mon_state_parse(const char *s); /* -1 if not one */
 
-/* what cnc serve keeps in $store/alerts/state: node TAB check TAB state TAB since TAB checked TAB value */
+/* what cnc serve keeps in $store/alerts/state:
+ * node TAB check TAB state TAB since TAB checked TAB value [TAB notified] */
 typedef struct {
     char *node, *check, *value;
     int state;
     int64_t since, checked; /* epoch ms */
     int owner;              /* serve only: who sets it (MON_AGENT, MON_SERVE) */
+    int notified;           /* the state the notifiers last heard of */
 } monstate_t;
 
 enum { MON_AGENT, MON_SERVE };

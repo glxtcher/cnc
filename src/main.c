@@ -12,8 +12,10 @@
 #include "logpull.h"
 #include "session.h"
 #include "mon.h"
+#include "notify.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <signal.h>
 #include <regex.h>
@@ -99,11 +101,16 @@ static const char *usage_text =
     "  mon [NODES] [--failed]             each node's checks as cnc serve last saw them, the bad\n"
     "                                     ones first: mon.check[NAME] settings, and node-silent\n"
     "                                     and skew from the controller\n"
+    "  mon test NOTIFY [NODES]            post a test alert to mon.notify[NOTIFY] now\n"
+    "  alerts                             alerts waiting to be posted (and why), then the last\n"
+    "                                     ones posted or given up\n"
+    "  secret set NAME | list | rm NAME   values for @secret:NAME (set reads stdin), kept in\n"
+    "                                     $store/secrets, never in the journal\n"
     "  serve [--listen ADDR]              serve agents (default :7531, or the port of the\n"
     "                                     cluster setting cnc.controller)\n"
     "  --bash-completion                  print the bash completion script\n"
     "\n"
-    "-o json gives get, list, log, status, versions, drift, logs, agents and mon as JSON.\n"
+    "-o json gives get, list, log, status, versions, drift, logs, agents, mon and alerts as JSON.\n"
     "Output is colored on a terminal; --color=always|never|auto, or NO_COLOR=1, changes that.\n"
     "Environment: CNC_HOME (default /var/lib/cnc), CNC_CLUSTER, CNC_USER, NO_COLOR.\n";
 
@@ -1461,6 +1468,7 @@ static int pick_nodes(store_t *s, const opts_t *o, int **idx)
 }
 
 static int cmd_rolling(const opts_t *o, const char *cluster, int plan_only);
+static void rolling_quiet(store_t *s, const int *bi, int len, int on);
 
 static int cmd_apply(const opts_t *o, const char *cluster, int plan_only)
 {
@@ -1907,6 +1915,7 @@ static int cmd_rolling(const opts_t *o, const char *cluster, int plan_only)
             }
             if (write) {
                 int drained_ok = 1;
+                rolling_quiet(&s, bi, len, 1);
                 for (int i = 0; i < ns; i++)
                     if (lb_runtime(&s, &steps[i], "drain", timeout, &r) < 0)
                         drained_ok = 0;
@@ -1939,6 +1948,7 @@ static int cmd_rolling(const opts_t *o, const char *cluster, int plan_only)
                            r.nodes_changed == 1 ? "" : "s", r.nodes_failed);
                     free(msg);
                 }
+                rolling_quiet(&s, bi, len, 0);
             }
             apply_result_free(&r);
             for (int i = 0; i < ns; i++) {
@@ -4503,6 +4513,276 @@ static int cmd_agents(const opts_t *o, const char *cluster)
     return 0;
 }
 
+/* ---- alerts: secrets, the queue, a test post ---- */
+
+/* a rolling apply silences its batch: cnc serve sends no alerts for these nodes until the files go
+ * (or expire, should the apply be killed) */
+static void rolling_quiet(store_t *s, const int *bi, int len, int on)
+{
+    char *dir = xasprintf("%s/alerts", s->dir), *qd = xasprintf("%s/quiet", dir);
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (on) {
+        mkdir(dir, 0750);
+        mkdir(qd, 0750);
+    }
+    for (int i = 0; i < len; i++) {
+        char *nn = node_name(&s->c.nodes[bi[i]]), *p = xasprintf("%s/%s", qd, nn);
+        if (on) {
+            char *t = xasprintf("%lld rolling apply\n", (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000 + 3600000);
+            write_file_atomic(p, t, strlen(t), 0640);
+            free(t);
+        } else {
+            unlink(p);
+        }
+        free(p);
+        free(nn);
+    }
+    free(qd);
+    free(dir);
+}
+
+static int cmp_strp(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static int cmd_secret(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    const char *sub = o->args.n > 1 ? o->args.v[1] : "";
+    char *err = NULL;
+    if (strcmp(sub, "set") && strcmp(sub, "list") && strcmp(sub, "rm"))
+        die("usage: cnc secret set NAME (the value on stdin) | secret list | secret rm NAME");
+    if (strcmp(sub, "list") && o->args.n != 3)
+        die("usage: cnc secret %s NAME", sub);
+    store_open(&s, cluster, 0);
+    if (!strcmp(sub, "set")) {
+        sb_t b = {0};
+        char buf[4096];
+        size_t n;
+        if (isatty(0))
+            fprintf(stderr, "the value of %s, then Enter and Ctrl-D: ", o->args.v[2]);
+        while ((n = fread(buf, 1, sizeof buf, stdin)) > 0 && b.len < 65536)
+            sb_addn(&b, buf, n);
+        while (b.len && (b.s[b.len - 1] == '\n' || b.s[b.len - 1] == '\r'))
+            b.s[--b.len] = 0;
+        if (!b.len)
+            die("no value on stdin");
+        if (secret_write(s.dir, o->args.v[2], b.s, &err) < 0)
+            die("%s", err);
+        memset(b.s, 0, b.len);
+        sb_free(&b);
+        printf("secret %s set; use it as @secret:%s\n", o->args.v[2], o->args.v[2]);
+    } else if (!strcmp(sub, "rm")) {
+        char *p;
+        if (!mon_secret_name_ok(o->args.v[2]))
+            die("bad secret name %s", o->args.v[2]);
+        p = secret_path(s.dir, o->args.v[2]);
+        if (unlink(p) < 0)
+            die("no secret %s", o->args.v[2]);
+        printf("secret %s removed\n", o->args.v[2]);
+        free(p);
+    } else {
+        char *dir = xasprintf("%s/secrets", s.dir);
+        DIR *d = opendir(dir);
+        struct dirent *e;
+        strv_t names = {0};
+        sb_t js = {0};
+        while (d && (e = readdir(d)))
+            if (e->d_name[0] != '.' && mon_secret_name_ok(e->d_name))
+                strv_push(&names, xstrdup(e->d_name));
+        if (d)
+            closedir(d);
+        if (names.n)
+            qsort(names.v, (size_t)names.n, sizeof(char *), cmp_strp);
+        for (int i = 0; i < names.n; i++) /* names only: values stay where they are */
+            if (o->json)
+                json_obj(&js, 1, "name", names.v[i]);
+            else
+                printf("%s\n", names.v[i]);
+        if (o->json)
+            json_end(&js);
+        else if (!names.n)
+            printf("no secrets (cnc secret set NAME)\n");
+        strv_free(&names);
+        free(dir);
+    }
+    store_close(&s);
+    return 0;
+}
+
+/* the queue, then what was posted lately */
+static int cmd_alerts(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    alertq_t *q = NULL;
+    int n = 0;
+    char *lp, *text;
+    sb_t js = {0};
+    struct timespec now;
+    int64_t nms;
+
+    store_open(&s, cluster, 0);
+    clock_gettime(CLOCK_REALTIME, &now);
+    nms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    alertq_list(s.dir, &q, &n);
+    if (!o->json)
+        printf(n ? "queued:\n" : "queued: none\n");
+    for (int i = 0; i < n; i++) {
+        char *site = url_site(q[i].url), created[32], next[48];
+        time_t t = (time_t)(q[i].created / 1000);
+        struct tm tm;
+        if (o->json) {
+            char a[24], b[24], c[24];
+            strv_t texts = {0};
+            for (int k = 0; k < q[i].alerts.n; k++) {
+                char *x = xstrdup(q[i].alerts.v[k]), *tb = strchr(x, '\t');
+                if (tb)
+                    *tb = 0;
+                strv_push(&texts, x);
+            }
+            {
+                char *arr = json_strv(&texts);
+                json_obj(&js, 8, "status", "queued", "notify", q[i].notify, "site", site, "created",
+                         json_num(a, (long)q[i].created), "attempts", json_num(b, q[i].attempts), "next",
+                         json_num(c, (long)q[i].next), "error", *q[i].error ? q[i].error : NULL, "alerts", arr);
+                free(arr);
+            }
+            strv_free(&texts);
+        } else {
+            localtime_r(&t, &tm);
+            strftime(created, sizeof created, "%Y-%m-%d %H:%M:%S", &tm);
+            if (q[i].attempts)
+                snprintf(next, sizeof next, "again in %llds",
+                         (long long)(q[i].next > nms ? (q[i].next - nms + 999) / 1000 : 0));
+            else
+                snprintf(next, sizeof next, "not tried yet");
+            printf("  [%s] [%s] to %s, %d alert%s, %s%s%s%s%s%s\n", created, q[i].notify, site, q[i].alerts.n,
+                   q[i].alerts.n == 1 ? "" : "s", next, q[i].attempts ? ", " : "", q[i].attempts ? "last: " : "",
+                   q[i].attempts ? col(C_FAIL) : "", q[i].attempts ? q[i].error : "", q[i].attempts ? col(C_RESET) : "");
+            for (int k = 0; k < q[i].alerts.n; k++) {
+                const char *tb = strchr(q[i].alerts.v[k], '\t');
+                printf("      %s%.*s%s\n", col(C_WARN), tb ? (int)(tb - q[i].alerts.v[k]) : (int)strlen(q[i].alerts.v[k]),
+                       q[i].alerts.v[k], col(C_RESET));
+            }
+        }
+        free(site);
+    }
+    alertq_free(q, n);
+    free(q);
+    lp = xasprintf("%s/alerts/log", s.dir);
+    text = read_file(lp, NULL);
+    if (text) {
+        strv_t lines = strv_split(text, '\n');
+        int from = lines.n > 20 && !o->json ? lines.n - 20 : 0;
+        if (!o->json && lines.n)
+            printf("\nlately:\n");
+        for (int i = from; i < lines.n; i++) {
+            strv_t f = strv_split(lines.v[i], '\t');
+            if (f.n == 4) {
+                if (o->json) {
+                    json_obj(&js, 4, "status", f.v[2], "notify", f.v[1], "time", f.v[0], "detail", f.v[3]);
+                } else {
+                    struct tm tm = {0};
+                    char ts[32] = "";
+                    if (sscanf(f.v[0], "%d-%d-%dT%d:%d:%dZ", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour,
+                               &tm.tm_min, &tm.tm_sec) == 6) {
+                        time_t t;
+                        tm.tm_year -= 1900;
+                        tm.tm_mon -= 1;
+                        t = timegm(&tm);
+                        localtime_r(&t, &tm);
+                        strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", &tm);
+                    }
+                    printf("  [%s] [%s] %s%s%s %s\n", ts, f.v[1],
+                           col(!strcmp(f.v[2], "posted") ? C_OK : C_FAIL), f.v[2], col(C_RESET), f.v[3]);
+                }
+            }
+            strv_free(&f);
+        }
+        strv_free(&lines);
+        free(text);
+    }
+    if (o->json)
+        json_end(&js);
+    free(lp);
+    store_close(&s);
+    return 0;
+}
+
+/* cnc mon test NAME [NODES]: a test alert to the notifier, posted now, from here */
+static int mon_test(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    int *idx = NULL, n, rc = 1, found = 0;
+    opts_t o2 = *o;
+    strv_t args = {0};
+    if (o->args.n < 3)
+        die("usage: cnc mon test NOTIFY [NODES]   (a test alert to mon.notify[NOTIFY], posted now)");
+    store_open(&s, cluster, 0);
+    /* pick_nodes reads args[1]: the nodes after the name */
+    strv_push(&args, xstrdup("mon"));
+    for (int i = 3; i < o->args.n; i++)
+        strv_push(&args, xstrdup(o->args.v[i]));
+    o2.args = args;
+    n = pick_nodes(&s, &o2, &idx);
+    for (int i = 0; i < n && !found; i++) {
+        node_t *nd = &s.c.nodes[idx[i]];
+        kvlist_t st;
+        monnotify_t *nv = NULL;
+        strv_t bad = {0};
+        char *err = NULL;
+        int nn;
+        if (node_state(&s.c, nd, &st, &err) < 0) {
+            free(err);
+            continue;
+        }
+        nn = mon_notifies(&st, &nv, &bad);
+        for (int j = 0; j < bad.n; j++) {
+            char *tab = strchr(bad.v[j], '\t');
+            if (tab && (size_t)(tab - bad.v[j]) == strlen(o->args.v[2]) && !strncmp(bad.v[j], o->args.v[2], strlen(o->args.v[2])))
+                die("mon.notify[%s]: %s", o->args.v[2], tab + 1);
+        }
+        for (int j = 0; j < nn; j++)
+            if (!strcmp(nv[j].name, o->args.v[2])) {
+                struct timespec now;
+                int64_t ms;
+                char *nm = node_name(nd), *line, *body, *site = url_site(nv[j].url);
+                strv_t lines = {0};
+                int status;
+                found = 1;
+                clock_gettime(CLOCK_REALTIME, &now);
+                ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+                line = alert_line(s.c.name, nm, nd->host, "test", MON_OK, MON_WARN, "a test alert from cnc mon test", ms, ms);
+                strv_push(&lines, line);
+                body = notify_body(s.c.name, &lines, ms);
+                if (notify_post(s.dir, nv[j].url, nv[j].secret, body, ms, &status, &err) == 0) {
+                    printf("posted a test alert for %s.%s to %s (HTTP %d)%s\n", s.c.name, nm, site, status,
+                           *nv[j].secret ? ", signed" : "");
+                    rc = 0;
+                } else {
+                    fprintf(stderr, "cnc: mon.notify[%s]: %s\n", nv[j].name, err);
+                    free(err);
+                }
+                strv_free(&lines);
+                free(body);
+                free(site);
+                free(nm);
+            }
+        mon_notifies_free(nv, nn);
+        free(nv);
+        strv_free(&bad);
+        kvlist_free(&st);
+    }
+    if (!found)
+        die("no node%s has mon.notify[%s]", o->args.n > 3 ? " there" : "", o->args.v[2]);
+    strv_free(&args);
+    free(idx);
+    store_close(&s);
+    return rc;
+}
+
 /* ---- monitoring: what cnc serve last saw of each node's checks ---- */
 
 static const char *mon_col(int st)
@@ -4543,6 +4823,8 @@ static int cmd_mon(const opts_t *o, const char *cluster)
     sb_t js = {0};
     struct timespec now;
 
+    if (o->args.n > 1 && !strcmp(o->args.v[1], "test"))
+        return mon_test(o, cluster);
     store_open(&s, cluster, 0);
     n = pick_nodes(&s, o, &idx);
     for (int i = 0; i < n; i++) {
@@ -4749,7 +5031,7 @@ static const char *bash_completion =
     "            -*) ;; *) cmd=${COMP_WORDS[i]}; break ;; esac\n"
     "    done\n"
     "    if [[ -z $cmd ]]; then\n"
-    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind versions diff drift log logs show undo fsck backup restore analyse complete enroll revoke agents mon serve' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind versions diff drift log logs show undo fsck backup restore analyse complete enroll revoke agents mon alerts secret serve' -- \"$cur\"))\n"
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
@@ -4875,6 +5157,10 @@ int main(int argc, char **argv)
             rc = cmd_agents(&o, cluster);
         else if (!strcmp(cmd, "mon"))
             rc = cmd_mon(&o, cluster);
+        else if (!strcmp(cmd, "alerts"))
+            rc = cmd_alerts(&o, cluster);
+        else if (!strcmp(cmd, "secret"))
+            rc = cmd_secret(&o, cluster);
         else if (!strcmp(cmd, "serve"))
             rc = cmd_serve(&o, cluster);
         else

@@ -16,6 +16,7 @@
 #include "io.h"
 #include "journal.h"
 #include "mon.h"
+#include "notify.h"
 #include "resolve.h"
 #include "snapshot.h"
 #include "../vendor/libtp/tp.h"
@@ -544,6 +545,11 @@ typedef struct {
     strv_t bad;       /* "NAME\tWHY" */
     int64_t contact;  /* the last message from its agent, or when we started */
     int online, caps;
+    int64_t *fors;    /* per name: how long a state must hold before it alerts */
+    int64_t for_default;
+    monnotify_t *notifies;
+    int nnotifies;
+    int maint;        /* cnc.state = maint: no alerts */
 } mnode_t;
 
 static task_mutex mon_lock = TP_MUTEX_INIT;
@@ -591,7 +597,7 @@ static void ment_set(const char *node, const char *check, int state, const char 
     if (!e) {
         ments = xrealloc(ments, sizeof(monstate_t) * (size_t)(nments + 1));
         e = &ments[nments++];
-        *e = (monstate_t){xstrdup(node), xstrdup(check), xstrdup(value), state, since, checked, owner};
+        *e = (monstate_t){xstrdup(node), xstrdup(check), xstrdup(value), state, since, checked, owner, MON_OK};
         if (state != MON_OK)
             logfail(node, "check %s: %s (%s)", check, mon_state_name(state), value);
         mon_dirty = mon_changed = 1;
@@ -655,6 +661,9 @@ static void mnodes_free(mnode_t *v, int n)
         tlv_free(&v[i].checks);
         strv_free(&v[i].names);
         strv_free(&v[i].bad);
+        free(v[i].fors);
+        mon_notifies_free(v[i].notifies, v[i].nnotifies);
+        free(v[i].notifies);
     }
     free(v);
 }
@@ -667,6 +676,7 @@ static void mon_reload(server_t *srv)
     cluster_t cs;
     mnode_t *nv;
     int nn, same;
+    strv_t logged = {0};
 
     if (stat(jp, &st) < 0)
         memset(&st, 0, sizeof st);
@@ -694,25 +704,47 @@ static void mon_reload(server_t *srv)
         nv[i].node = node_name(nd);
         nv[i].host = xstrdup(nd->host);
         nv[i].enrolled = agent_key(srv->store, nd->group, nd->index, k) == 0;
+        nv[i].for_default = MON_FOR_MS;
+        nv[i].fors = xcalloc(1, sizeof(int64_t));
         if (node_state(&cs, nd, &kv, &err) < 0) {
             strv_push(&nv[i].bad, xasprintf("settings\t%s", err));
             free(err);
             err = NULL;
         } else {
+            strv_t nbad = {0};
             nd_ = mon_checks(&kv, &defs, &nv[i].bad);
             mon_checks_encode(defs, nd_, &nv[i].checks);
-            for (int j = 0; j < nd_; j++)
+            nv[i].for_default = mon_for_default(&kv);
+            free(nv[i].fors);
+            nv[i].fors = xcalloc((size_t)(nd_ + nv[i].bad.n + 1), sizeof(int64_t));
+            for (int j = 0; j < nd_; j++) {
                 strv_push(&nv[i].names, xstrdup(defs[j].name));
+                nv[i].fors[j] = defs[j].for_ms >= 0 ? defs[j].for_ms : nv[i].for_default;
+            }
             mon_checks_free(defs, nd_);
             free(defs);
+            nv[i].nnotifies = mon_notifies(&kv, &nv[i].notifies, &nbad);
+            for (int j = 0; j < nbad.n; j++)
+                if (strv_find(&logged, nbad.v[j]) < 0) {
+                    char *tab = strchr(nbad.v[j], '\t');
+                    if (tab)
+                        logfail("mon", "notifier %.*s: %s", (int)(tab - nbad.v[j]), nbad.v[j], tab + 1);
+                    strv_push(&logged, xstrdup(nbad.v[j]));
+                }
+            strv_free(&nbad);
+            for (int j = 0; j < kv.n; j++)
+                if (!strcmp(kv.v[j].path, "cnc.state") && kv.v[j].value && !strcmp(kv.v[j].value, "maint"))
+                    nv[i].maint = 1;
         }
         for (int j = 0; j < nv[i].bad.n; j++) { /* a bad check is still one of its checks */
             char *tab = strchr(nv[i].bad.v[j], '\t');
+            nv[i].fors[nv[i].names.n] = nv[i].for_default;
             strv_push(&nv[i].names, xstrndup(nv[i].bad.v[j], tab ? (size_t)(tab - nv[i].bad.v[j]) : 0));
         }
         kvlist_free(&kv);
     }
     cluster_free(&cs);
+    strv_free(&logged);
 
     task_mutex_lock(&mon_lock);
     {
@@ -925,6 +957,137 @@ static void mon_silence(void)
     }
 }
 
+/* a node silenced by a rolling apply: $store/alerts/quiet/NODE holds an expiry in ms */
+static int quiet(server_t *srv, const char *node, int64_t now)
+{
+    char *p = xasprintf("%s/alerts/quiet/%s", srv->store, node), *t = read_file(p, NULL);
+    int q = t && strtoll(t, NULL, 10) > now;
+    free(t);
+    free(p);
+    return q;
+}
+
+static int64_t check_for(const mnode_t *m, const char *check)
+{
+    int i;
+    if (!strcmp(check, "node-silent")) /* it waited 3 summaries already */
+        return 0;
+    i = strv_find(&m->names, check);
+    return i >= 0 ? m->fors[i] : m->for_default;
+}
+
+/* a change of state that held for long enough becomes an alert to each notifier that wants it;
+ * under mon_lock */
+static void mon_alerts(server_t *srv)
+{
+    int64_t now = now_ms();
+    for (int i = 0; i < nments; i++) {
+        monstate_t *e = &ments[i];
+        mnode_t *m;
+        int sent = 0;
+        char *line;
+        if (e->notified == e->state || !(m = mnode_find(e->node)))
+            continue;
+        if (m->maint || quiet(srv, e->node, now)) /* it alerts once it is ready, if it still has to */
+            continue;
+        if (now - e->since < check_for(m, e->check))
+            continue;
+        line = alert_line(srv->cluster, e->node, m->host, e->check, e->notified, e->state, e->value, e->since, now);
+        for (int j = 0; j < m->nnotifies; j++) {
+            char *err = NULL;
+            if (!mon_notify_wants(&m->notifies[j], e->notified, e->state))
+                continue;
+            if (alertq_add(srv->store, srv->cluster, &m->notifies[j], line, now, &err) < 0) {
+                logfail("mon", "alert to %s: %s", m->notifies[j].name, err);
+                free(err);
+                continue;
+            }
+            sent++;
+            if (sent == 1)
+                logmsg(e->node, "alert: check %s %s -> %s, to %s", e->check, mon_state_name(e->notified),
+                       mon_state_name(e->state), m->notifies[j].name);
+            else
+                logmsg(e->node, "alert: check %s, also to %s", e->check, m->notifies[j].name);
+        }
+        free(line);
+        e->notified = e->state;
+        mon_dirty = 1;
+    }
+}
+
+/* posts what is due from the queue; alerts within the grouping window go out as one post */
+static void *notify_task(void *arg)
+{
+    server_t *srv = arg;
+    int64_t group = env_ms("CNC_MON_GROUP_MS", 30000), retry = env_ms("CNC_MON_RETRY_MS", 10000);
+    int64_t giveup = env_ms("CNC_MON_GIVEUP_MS", 86400000);
+    for (;;) {
+        alertq_t *q = NULL;
+        int n = 0;
+        int64_t now = now_ms();
+        alertq_list(srv->store, &q, &n);
+        /* merge the fresh ones of a notifier once the oldest has waited out the window */
+        for (int i = 0; i < n; i++) {
+            if (q[i].attempts || !q[i].file || now - q[i].created < group)
+                continue;
+            for (int j = i + 1; j < n; j++)
+                if (q[j].file && !q[j].attempts && !strcmp(q[j].notify, q[i].notify) && !strcmp(q[j].url, q[i].url) &&
+                    !strcmp(q[j].secret, q[i].secret) && q[j].created - q[i].created <= group) {
+                    for (int k = 0; k < q[j].alerts.n; k++)
+                        strv_push(&q[i].alerts, xstrdup(q[j].alerts.v[k]));
+                    if (alertq_save(&q[i]) == 0)
+                        unlink(q[j].file);
+                    free(q[j].file);
+                    q[j].file = NULL;
+                }
+        }
+        for (int i = 0; i < n; i++) {
+            char *body, *err = NULL, *site;
+            int status;
+            if (!q[i].file || (q[i].attempts ? q[i].next > now : now - q[i].created < group))
+                continue;
+            site = url_site(q[i].url);
+            body = notify_body(q[i].cluster, &q[i].alerts, now);
+            if (notify_post(srv->store, q[i].url, q[i].secret, body, now, &status, &err) == 0) {
+                char *d = xasprintf("%d alert%s to %s (HTTP %d)", q[i].alerts.n, q[i].alerts.n == 1 ? "" : "s", site,
+                                    status);
+                unlink(q[i].file);
+                logmsg(q[i].notify, "posted %s", d);
+                alerts_log(srv->store, q[i].notify, "posted", d);
+                free(d);
+            } else if (now - q[i].created > giveup) {
+                char *d = xasprintf("%d alert%s to %s, after %d tries: %s", q[i].alerts.n, q[i].alerts.n == 1 ? "" : "s",
+                                    site, q[i].attempts + 1, err);
+                unlink(q[i].file);
+                logfail(q[i].notify, "gave up %s", d);
+                alerts_log(srv->store, q[i].notify, "gave-up", d);
+                free(d);
+            } else {
+                int64_t wait = retry;
+                for (int k = 0; k < q[i].attempts && wait < 3600000; k++)
+                    wait *= 2;
+                if (wait > 3600000)
+                    wait = 3600000;
+                q[i].attempts++;
+                q[i].next = now + wait;
+                free(q[i].error);
+                q[i].error = xstrdup(err);
+                alertq_save(&q[i]);
+                logfail(q[i].notify, "post to %s failed (try %d): %s; again in %llds", site, q[i].attempts, err,
+                        (long long)(wait / 1000));
+                alerts_log(srv->store, q[i].notify, "failed", err);
+            }
+            free(err);
+            free(body);
+            free(site);
+        }
+        alertq_free(q, n);
+        free(q);
+        task_sleep_ms((int)env_ms("CNC_MON_QUEUE_MS", 1000));
+    }
+    return NULL;
+}
+
 static void *monitor_task(void *arg)
 {
     server_t *srv = arg;
@@ -946,6 +1109,7 @@ static void *monitor_task(void *arg)
         }
         task_mutex_lock(&mon_lock);
         mon_silence();
+        mon_alerts(srv);
         mon_flush();
         task_mutex_unlock(&mon_lock);
         task_sleep_ms((int)tick);
@@ -1471,9 +1635,11 @@ int serve_main(const char *store, const char *cluster, const char *listen_spec, 
     }
     mon_start(&srv);
     {
-        task_t *mt = task_run(pool, monitor_task, &srv, 0);
+        task_t *mt = task_run(pool, monitor_task, &srv, 0), *nt = task_run(pool, notify_task, &srv, 0);
         if (mt)
             task_detach(mt);
+        if (nt)
+            task_detach(nt);
     }
     t = task_run(pool, acceptor, &srv, 0);
     if (!t)

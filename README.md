@@ -414,6 +414,32 @@ pass quietly.
 - **Where it is kept.** `$store/alerts/state` holds each check's state, since when, when it last ran, and its value, so `cnc mon` works without the server, and a restarted server keeps each state's since. Every change of state goes to the event log too (`cnc logs --failed`).
 - **Not applied.** `mon.*`, `logs.*` and `analyse.*` are cnc's own settings, like `cnc.*`: they take effect without `cnc apply`, and `cnc plan` leaves them out.
 
+### Alerts
+
+A change of state goes to webhooks, as a JSON POST:
+
+```sh
+echo "$HOOK_SECRET" | cnc secret set ops-hook          # kept in $store/secrets, mode 600
+cnc set 'prod.mon.notify[ops].webhook' https://hooks.example.com/cnc -i
+cnc set 'prod.mon.notify[ops].on' crit,recover -i       # default: warn, crit, recover
+cnc set 'prod.mon.notify[ops].secret' @secret:ops-hook -i
+cnc mon test ops                                        # post a test alert now
+cnc alerts                                              # waiting to be posted, then the last ones posted
+```
+
+```json
+{"cluster": "prod", "time": 1796967444323, "text": "prod: web[0] root ok -> crit (93% used, ...)",
+ "alerts": [{"node": "prod.web[0]", "host": "web-1", "check": "root", "from": "ok", "to": "crit",
+             "value": "93% used, 2% of inodes, 3.1 GiB free", "since": 1796967443067, "time": 1796967443230}]}
+```
+
+- **Signed.** With a secret, `X-Cnc-Timestamp` is the time of the post in ms and `X-Cnc-Signature` is `sha256=` and the hex HMAC-SHA256 of `TIMESTAMP.BODY`, keyed with the secret. The receiver checks both, and refuses an old timestamp. A secret must be `@secret:NAME`: a value in a setting would be in the journal, in backups and in every plan, so a notifier with one is refused (and the refusal logged).
+- **Held, then grouped.** A state must hold for `for` (default `2m`; `mon.for` for a group or the cluster, `mon.check[NAME].for` for one check) before it alerts, so a flapping check stays quiet. Alerts within 30 s of each other go out as one post per notifier.
+- **Never lost.** Each alert is a file in `$store/alerts/queue/` until it is posted. A failed post is tried again after 10 s, 20 s, 40 s, ... up to every hour, across restarts of `cnc serve`; after a day it is given up and logged. `cnc alerts` shows what waits and why.
+- **Quiet in maintenance.** A node in `cnc maint`, or in the batch a rolling apply is working on, alerts nothing. Once it is ready, a state that still differs from the last one posted is posted.
+- **Logged.** Every alert, post and failure goes to the event log (`cnc logs`, `cnc logs ops`), and posts to `$store/alerts/log`. Logs name only the hook's site (`https://hooks.example.com`), as a path may hold a token.
+- **https** goes through OpenSSL's libssl, opened when first needed, so neither cnc nor cncd needs it to build. The certificate is checked against the system's store (`CNC_CA_FILE` names another) and against the host in the URL. `http` checks take `https://` the same way.
+
 ## Output
 
 `cnc log` prints one line per change, newest first, in local time, and always
@@ -459,6 +485,7 @@ objects, without colors. Times are UTC as stored, nodes are full addresses:
 | `logs`     | event          | `time`, `who`, `status` (`ok` or `failed`), `event` |
 | `agents`   | node           | `node`, `host`, `key` (whole), `online` (null while `cnc serve` is not running), `last_contact` (Unix time), `from`, `facts` |
 | `mon`      | check          | `node`, `host`, `check`, `state` (`ok`, `warn`, `crit`), `since` and `checked` (epoch ms), `value` |
+| `alerts`   | queued post or logged one | `status` (`queued`, `posted`, `failed`, `gave-up`), `notify`; queued: `site`, `created`, `attempts`, `next` (epoch ms), `error`, `alerts` (texts); logged: `time`, `detail` |
 
 ```sh
 cnc status -o json | jq -r '.[] | select(.pending > 0) | .node'
@@ -527,5 +554,5 @@ each batch from its balancers and gating on their health checks.
 Logs: sources per node with the defaults of its layers, pulls and live
 follows over a side port, and analysis sessions (`cnc analyse`). Checks:
 `mon.check[NAME]` settings run by the agent, `node-silent` and `skew` from
-the controller, and `cnc mon`. Next: alerts to webhooks, then checks on log
-patterns.
+the controller, and `cnc mon`. Alerts: signed JSON posts to webhooks from a
+queue that survives restarts. Next: checks on log patterns.
