@@ -11,6 +11,7 @@
 #include "logsrc.h"
 #include "logpull.h"
 #include "session.h"
+#include "mon.h"
 
 #include <ctype.h>
 #include <dlfcn.h>
@@ -95,11 +96,14 @@ static const char *usage_text =
     "  logs [NODE|PEER] [--failed] [--since T] [-f]\n"
     "                                     what cnc serve saw: connections, enrollments, facts,\n"
     "                                     failed handshakes (kept apart from the change log)\n"
+    "  mon [NODES] [--failed]             each node's checks as cnc serve last saw them, the bad\n"
+    "                                     ones first: mon.check[NAME] settings, and node-silent\n"
+    "                                     and skew from the controller\n"
     "  serve [--listen ADDR]              serve agents (default :7531, or the port of the\n"
     "                                     cluster setting cnc.controller)\n"
     "  --bash-completion                  print the bash completion script\n"
     "\n"
-    "-o json gives get, list, log, status, versions, drift, logs and agents as JSON.\n"
+    "-o json gives get, list, log, status, versions, drift, logs, agents and mon as JSON.\n"
     "Output is colored on a terminal; --color=always|never|auto, or NO_COLOR=1, changes that.\n"
     "Environment: CNC_HOME (default /var/lib/cnc), CNC_CLUSTER, CNC_USER, NO_COLOR.\n";
 
@@ -4499,6 +4503,99 @@ static int cmd_agents(const opts_t *o, const char *cluster)
     return 0;
 }
 
+/* ---- monitoring: what cnc serve last saw of each node's checks ---- */
+
+static const char *mon_col(int st)
+{
+    return col(st == MON_CRIT ? C_FAIL : st == MON_WARN ? C_WARN : C_OK);
+}
+
+/* "45s", "12m", "3h12m", "2d4h" */
+static void fmt_age(char *buf, size_t n, int64_t ms)
+{
+    long long s = ms > 0 ? ms / 1000 : 0;
+    if (s < 60)
+        snprintf(buf, n, "%llds", s);
+    else if (s < 3600)
+        snprintf(buf, n, "%lldm", s / 60);
+    else if (s < 86400)
+        snprintf(buf, n, "%lldh%02lldm", s / 3600, s / 60 % 60);
+    else
+        snprintf(buf, n, "%lldd%02lldh", s / 86400, s / 3600 % 24);
+}
+
+static int mon_rank(const void *a, const void *b)
+{
+    const monstate_t *x = a, *y = b;
+    int c = y->state - x->state; /* the bad ones first */
+    if (!c)
+        c = strcmp(x->node, y->node);
+    return c ? c : strcmp(x->check, y->check);
+}
+
+static int cmd_mon(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    int *idx = NULL, n, nv = 0, nsel = 0, serving;
+    monstate_t *v = NULL, *sel;
+    strv_t names = {0}, hosts = {0}, online = {0};
+    char *path;
+    sb_t js = {0};
+    struct timespec now;
+
+    store_open(&s, cluster, 0);
+    n = pick_nodes(&s, o, &idx);
+    for (int i = 0; i < n; i++) {
+        strv_push(&names, node_name(&s.c.nodes[idx[i]]));
+        strv_push(&hosts, xstrdup(s.c.nodes[idx[i]].host));
+    }
+    path = mon_state_path(s.dir);
+    if (mon_state_read(path, &v, &nv) < 0)
+        die("cannot read %s: %s", path, strerror(errno));
+    serving = ctl_online(s.dir, &online) == 0;
+    sel = xcalloc((size_t)nv + 1, sizeof(monstate_t));
+    for (int i = 0; i < nv; i++)
+        if (strv_find(&names, v[i].node) >= 0 && (!o->failed || v[i].state != MON_OK))
+            sel[nsel++] = v[i];
+    qsort(sel, (size_t)nsel, sizeof(monstate_t), mon_rank);
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (!o->json && nsel)
+        printf("%-24s %-14s %-18s %-5s %-7s %s\n", "NODE", "HOST", "CHECK", "STATE", "SINCE", "VALUE");
+    for (int i = 0; i < nsel; i++) {
+        monstate_t *e = &sel[i];
+        const char *host = hosts.v[strv_find(&names, e->node)];
+        char *full = xasprintf("%s.%s", s.c.name, e->node);
+        if (o->json) {
+            char a[24], b[24];
+            json_obj(&js, 7, "node", full, "host", host, "check", e->check, "state", mon_state_name(e->state), "since",
+                     json_num(a, (long)e->since), "checked", json_num(b, (long)e->checked), "value", e->value);
+        } else {
+            char age[24];
+            fmt_age(age, sizeof age, (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 - e->since);
+            printf("%-24s %-14s %-18s %s%-5s%s %-7s %s\n", full, host, e->check, mon_col(e->state),
+                   mon_state_name(e->state), col(C_RESET), age, e->value);
+        }
+        free(full);
+    }
+    if (o->json)
+        json_end(&js);
+    else if (!nsel)
+        printf(o->failed ? "every check is ok\n"
+                         : "no check states yet: cnc serve keeps them once agents connect (checks are "
+                           "mon.check[NAME] settings)\n");
+    if (!serving)
+        fprintf(stderr, "cnc: cnc serve is not running: these are the states it saw last\n");
+    free(sel);
+    mon_state_free(v, nv);
+    free(path);
+    strv_free(&names);
+    strv_free(&hosts);
+    strv_free(&online);
+    free(idx);
+    store_close(&s);
+    return 0;
+}
+
 static int cmd_serve(const opts_t *o, const char *cluster)
 {
     store_t s;
@@ -4652,7 +4749,7 @@ static const char *bash_completion =
     "            -*) ;; *) cmd=${COMP_WORDS[i]}; break ;; esac\n"
     "    done\n"
     "    if [[ -z $cmd ]]; then\n"
-    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind versions diff drift log logs show undo fsck backup restore analyse complete enroll revoke agents serve' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind versions diff drift log logs show undo fsck backup restore analyse complete enroll revoke agents mon serve' -- \"$cur\"))\n"
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
@@ -4776,6 +4873,8 @@ int main(int argc, char **argv)
             rc = cmd_revoke(&o, cluster);
         else if (!strcmp(cmd, "agents"))
             rc = cmd_agents(&o, cluster);
+        else if (!strcmp(cmd, "mon"))
+            rc = cmd_mon(&o, cluster);
         else if (!strcmp(cmd, "serve"))
             rc = cmd_serve(&o, cluster);
         else

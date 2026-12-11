@@ -52,6 +52,8 @@ enum {
     MSG_LOGQ,        /* controller: send these logs to a port of mine (logwire.h) */
     MSG_LOGBLOCK,    /* agent, on that port: records */
     MSG_LOGEND,      /* agent, on that port: a source is done */
+    MSG_CHECKS,      /* controller: the checks this node runs (mon.h) */
+    MSG_CHECK,       /* agent: check states, on a change and once a minute */
 };
 
 typedef struct {

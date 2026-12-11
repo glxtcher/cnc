@@ -14,7 +14,8 @@ unset CNC_CLUSTER
 server=
 agent=
 hap=
-trap '[ -n "$hap" ] && kill $hap 2>/dev/null; [ -n "$agent" ] && kill $agent 2>/dev/null; [ -n "$server" ] && kill $server 2>/dev/null; rm -rf "$CNC_HOME"' EXIT
+web=
+trap '[ -n "$hap" ] && kill $hap 2>/dev/null; [ -n "$web" ] && kill $web 2>/dev/null; [ -n "$agent" ] && kill $agent 2>/dev/null; [ -n "$server" ] && kill $server 2>/dev/null; rm -rf "$CNC_HOME"' EXIT
 
 pass=0
 fail=0
@@ -579,7 +580,8 @@ token=$(printf '%s\n' "$out" | awk '$1 == "cncd" && $2 == "enroll" {print $4}')
 f set web[0].hw.ram 8G -i >/dev/null
 
 # started directly, not through f(): $! must be the server itself, or kill misses it
-"$CNC" -c farm serve --listen 127.0.0.1:0 >"$CNC_HOME/serve.out" 2>"$CNC_HOME/serve.log" &
+# checks every 300 ms, and an agent silent after 2.5 s
+CNC_MON_TICK_MS=300 CNC_MON_SILENT_MS=2500 "$CNC" -c farm serve --listen 127.0.0.1:0 >"$CNC_HOME/serve.out" 2>"$CNC_HOME/serve.log" &
 server=$!
 port=
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -709,7 +711,7 @@ echo "\$*" >> "$CNC_HOME/nft.log"
 exit 0
 EOF
     chmod +x "$CNC_HOME/pkg" "$CNC_HOME/nft"
-    CNCD_HOME=$CNC_HOME/agent1 CNCD_ROOT=$node CNCD_SYSTEMCTL=$CNC_HOME/systemctl \
+    CNCD_HOME=$CNC_HOME/agent1 CNCD_ROOT=$node CNCD_SYSTEMCTL=$CNC_HOME/systemctl CNCD_MON_SUMMARY_MS=500 \
         CNCD_HAPROXY_SOCK=$CNC_HOME/haproxy.sock CNCD_PKG=$CNC_HOME/pkg CNCD_NFT=$CNC_HOME/nft \
         "$CNCD" run 2>"$CNC_HOME/agent1.log" &
     agent=$!
@@ -986,18 +988,117 @@ show stat" cat "$CNC_HOME/haproxy.log"
         f rm "$k" -i >/dev/null
     done
 
+    # ---- checks: settings on a group, run by the agent, kept by cnc serve ----
+    python3 "$(dirname "$0")/fake_haproxy.py" "$CNC_HOME/haproxy.sock" "$CNC_HOME/haproxy.log" app/a=0 app/b=0 other/c=0 &
+    hap=$!
+    python3 -c "
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(503 if self.path == '/down' else 200)
+        self.send_header('Content-Length', '2')
+        self.end_headers()
+        self.wfile.write(b'ok')
+    def log_message(self, *a):
+        pass
+s = http.server.HTTPServer(('127.0.0.1', 0), H)
+print(s.server_address[1], flush=True)
+s.serve_forever()" >"$CNC_HOME/web.port" &
+web=$!
+    wait_for "$CNC_HOME/web.port" "[0-9]" || bad "test web server did not start"
+    wport=$(cat "$CNC_HOME/web.port")
+    echo "RAID ok" >"$CNC_HOME/raid"
+    echo 0 >"$CNC_HOME/raid.rc"
+    mon_keys="db.mon.check[root].disk db.mon.check[root].warn db.mon.check[mem].mem db.mon.check[mem].warn
+        db.mon.check[mem].crit db.mon.check[nginx].svc db.mon.check[health].http db.mon.check[health].expect
+        db.mon.check[down].http db.mon.check[port].tcp db.mon.check[raid].cmd db.mon.check[raid].every
+        db.mon.check[backends].haproxy db.mon.check[backends].every db.mon.check[bad].tcp"
+    f set 'db.mon.check[root].disk' / -i >/dev/null
+    f set 'db.mon.check[root].warn' 0% -i >/dev/null
+    f set 'db.mon.check[mem].mem' yes -i >/dev/null
+    f set 'db.mon.check[mem].warn' 100% -i >/dev/null
+    f set 'db.mon.check[mem].crit' 100% -i >/dev/null
+    f set 'db.mon.check[nginx].svc' nginx -i >/dev/null
+    f set 'db.mon.check[health].http' "http://127.0.0.1:$wport/health" -i >/dev/null
+    f set 'db.mon.check[health].expect' 200 -i >/dev/null
+    f set 'db.mon.check[down].http' "http://127.0.0.1:$wport/down" -i >/dev/null
+    f set 'db.mon.check[port].tcp' "127.0.0.1:$wport" -i >/dev/null
+    f set 'db.mon.check[raid].cmd' "cat $CNC_HOME/raid; exit \$(cat $CNC_HOME/raid.rc)" -i >/dev/null
+    f set 'db.mon.check[raid].every' 1s -i >/dev/null
+    f set 'db.mon.check[backends].haproxy' 'app down > 0' -i >/dev/null
+    f set 'db.mon.check[backends].every' 1s -i >/dev/null
+    f set 'db.mon.check[bad].tcp' nohost -i >/dev/null
+    for i in $(seq 1 50); do f mon db 2>/dev/null | grep -q backends && break; sleep 0.2; done
+    out=$(f mon db 2>&1)
+    case $out in
+    "NODE "*"farm.db[0]"*"db-1"*"down"*"crit"*"HTTP 503 in "*"expected below 400"*) ok ;;
+    *) bad "mon: the bad ones first"; echo "$out" >&2 ;;
+    esac
+    contains "mon: disk" "warn  " sh -c "\"$CNC\" -c farm mon db | grep ' root '"
+    contains "mon: disk value" "% of inodes" f mon db
+    contains "mon: svc" "active" sh -c "\"$CNC\" -c farm mon db | grep ' nginx ' | grep ' ok '"
+    contains "mon: http" "HTTP 200 in " sh -c "\"$CNC\" -c farm mon db | grep ' health ' | grep ' ok '"
+    contains "mon: tcp" "connected in " f mon db
+    contains "mon: cmd value" "RAID ok" f mon db
+    contains "mon: haproxy" "none down" f mon db
+    contains "mon: mem" "% used of " f mon db
+    contains "mon: a bad setting" "bad setting: tcp takes HOST:PORT" f mon db
+    contains "mon: node-silent" "connected" sh -c "\"$CNC\" -c farm mon db | grep node-silent"
+    contains "mon: skew" "within 1 s of the controller" f mon db
+    out=$(f mon db --failed)
+    case $out in *nginx*|*" mem "*) bad "mon --failed shows ok ones"; echo "$out" >&2 ;; *down*root*) ok ;; *) bad "mon --failed"; echo "$out" >&2 ;; esac
+    jexpect "json mon" "crit warn ok ok" "' '.join(next(x['state'] for x in d if x['check'] == c) for c in ('down', 'root', 'raid', 'skew'))" f mon db -o json
+    jexpect "json mon: times in ms" "True" "all(x['since'] > 1700000000000 and x['checked'] >= x['since'] for x in d)" f mon db -o json
+    mkdir -p "$CNC_HOME/empty"
+    CNC_HOME=$CNC_HOME/empty "$CNC" init empty >/dev/null
+    contains "mon: none yet" "no check states yet" env CNC_HOME="$CNC_HOME/empty" "$CNC" -c empty mon
+    # a change of state: in cnc mon and the event log at once
+    echo "RAID degraded" >"$CNC_HOME/raid"
+    echo 2 >"$CNC_HOME/raid.rc"
+    for i in $(seq 1 50); do f mon db --failed | grep -q raid && break; sleep 0.2; done
+    contains "mon: a check went crit" "RAID degraded" sh -c "\"$CNC\" -c farm mon db --failed | grep ' raid ' | grep crit"
+    contains "mon: change logged" "check raid: ok -> crit (RAID degraded)" f logs db[0] --failed
+    echo "RAID ok" >"$CNC_HOME/raid"
+    echo 1 >"$CNC_HOME/raid.rc"
+    for i in $(seq 1 50); do f mon db --failed | grep ' raid ' | grep -q warn && break; sleep 0.2; done
+    contains "mon: exit 1 is warn" "warn" sh -c "\"$CNC\" -c farm mon db | grep ' raid '"
+    python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b'set server app/b health down\n'); s.recv(100)" "$CNC_HOME/haproxy.sock"
+    for i in $(seq 1 50); do f mon db --failed | grep -q backends && break; sleep 0.2; done
+    contains "mon: haproxy down" "1 down: app/b" sh -c "\"$CNC\" -c farm mon db --failed | grep ' backends ' | grep crit"
+    # a check removed: gone from the table; the others keep their since
+    since=$(f mon db -o json | python3 -c "import json, sys; print([x['since'] for x in json.load(sys.stdin) if x['check'] == 'root'][0])")
+    f rm 'db.mon.check[down].http' -i >/dev/null
+    for i in $(seq 1 50); do f mon db | grep -q ' down ' || break; sleep 0.2; done
+    case $(f mon db) in *" down "*) bad "mon: a removed check stays" ;; *) ok ;; esac
+    jexpect "mon: since kept" "$since" "[x['since'] for x in d if x['check'] == 'root'][0]" f mon db -o json
+    # the agent gives no checks to apply: they are cnc's own settings
+    case $(f plan db) in *mon.check*) bad "checks in the plan" ;; *) ok ;; esac
+    [ -f "$CNC_HOME/farm/alerts/state" ] && ok || bad "no alerts/state"
+    for k in $mon_keys; do
+        [ "$k" = 'db.mon.check[down].http' ] || f rm "$k" -i >/dev/null
+    done
+    kill $hap $web 2>/dev/null
+    wait $hap $web 2>/dev/null
+    hap= web=
+
     # the agent gone, then the server gone: nothing changes, it stays pending
     kill $agent 2>/dev/null
     wait $agent 2>/dev/null
     agent=
     f set db.nginx.worker_processes 6 -i >/dev/null
     contains "agent offline" "is not connected" f apply db -i
+    for i in $(seq 1 50); do f mon db | grep node-silent | grep -q crit && break; sleep 0.2; done
+    contains "mon: an agent gone" "no contact for more than 2500ms" sh -c "\"$CNC\" -c farm mon db | grep node-silent | grep crit"
+    contains "mon: silence logged" "check node-silent: ok -> crit" f logs db[0]
     contains "offline stays pending" "1 setting" f status db
     contains "fetch from an offline agent" "the agent of db[0] is not connected" f analyse fetch db
     kill $server 2>/dev/null
     wait $server 2>/dev/null
     server=
     contains "server down" "cnc serve is not running" f plan db
+    contains "mon with the server down" "cnc serve is not running: these are the states it saw last" f mon db
     contains "drift with the server down" "cannot check: cnc serve is not running" f drift db
     contains "online unknown" "(online is ?" f agents
     [ -f "$CNC_HOME/farm/agents/db.0.pub" ] || bad "db[0] has a key before replace"

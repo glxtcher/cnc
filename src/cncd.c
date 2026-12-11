@@ -14,7 +14,9 @@
  * CNCD_SYSTEMCTL is the systemctl to run (default "systemctl"), CNCD_PKG a package
  * command taking "install NAME [VERSION]" / "remove NAME" (default: apt-get, dnf or
  * apk), CNCD_NFT the nft to run (default "nft"), CNCD_HAPROXY_SOCK
- * is HAProxy's runtime socket for maintenance steps (default /run/haproxy/admin.sock).
+ * is HAProxy's runtime socket for maintenance steps and haproxy checks (default
+ * /run/haproxy/admin.sock), CNCD_MON_SUMMARY_MS how often check states are summed up
+ * to the controller (default a minute; tests).
  *
  * Files in CNCD_HOME (default /var/lib/cncd):
  *   agent.key     this agent's private key, hex (0600)
@@ -28,6 +30,8 @@
 #include "gz.h"
 #include "logread.h"
 #include "logwire.h"
+#include "http.h"
+#include "mon.h"
 #include "sha256.h"
 #include "util.h"
 #include "../vendor/monocypher/monocypher.h"
@@ -35,6 +39,7 @@
 #include <dirent.h>
 #include <glob.h>
 #include <poll.h>
+#include <pthread.h>
 #include <regex.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -50,6 +55,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -229,6 +235,8 @@ static int connect_controller(conn_t *c, controller_t *ctl, char **err)
     return 0;
 }
 
+static void mon_set(const msg_t *m);
+
 /* sends a request and waits for its answer; an ERROR answer becomes *err */
 static int request(conn_t *c, uint8_t type, const tlv_t *body, uint8_t want, msg_t *reply, char **err)
 {
@@ -254,6 +262,8 @@ static int request(conn_t *c, uint8_t type, const tlv_t *body, uint8_t want, msg
             return 0;
         if (reply->type == MSG_PING) /* the controller checks on us meanwhile */
             conn_send(c, MSG_PONG, reply->stream, reply->body, reply->len);
+        else if (reply->type == MSG_CHECKS)
+            mon_set(reply);
         msg_free(reply);
     }
 }
@@ -458,7 +468,8 @@ static int run_argv(strv_t argv, char **out)
     ssize_t n;
 
     strv_push(&argv, NULL);
-    if (pipe(p) < 0) {
+    /* close-on-exec: a check's child started meanwhile must not hold our pipe open */
+    if (pipe2(p, O_CLOEXEC) < 0) {
         strv_free(&argv);
         *out = xstrdup(strerror(errno));
         return -1;
@@ -1408,6 +1419,511 @@ fail:
     free(err);
 }
 
+/* ---- monitoring: a thread per check, and one that reports to the controller ----
+ *
+ * Checks keep running while the agent is disconnected; a new connection gets a
+ * summary at once. A CHECKS from the controller replaces the set: a check that
+ * did not change keeps its thread and state, the others stop when they next wake.
+ */
+typedef struct mcheck {
+    struct mcheck *next;
+    moncheck_t def;  /* fixed while the thread runs */
+    int state;       /* -1 until it ran */
+    int reported;    /* what the controller last heard, -1 nothing */
+    char *value;
+    int64_t since, checked;
+    int stop;        /* set (under mon_lock) when it left the list: the thread frees it */
+} mcheck_t;
+
+static pthread_mutex_t mon_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mon_cond = PTHREAD_COND_INITIALIZER;  /* the reporter, and a session ending */
+static pthread_cond_t mon_wake = PTHREAD_COND_INITIALIZER;  /* check threads: stop */
+static mcheck_t *mchecks;
+static conn_t *mon_conn;   /* where to report; NULL while disconnected */
+static int mon_sending, mon_fresh, mon_started;
+
+static void deadline_in(struct timespec *ts, int64_t ms)
+{
+    clock_gettime(CLOCK_REALTIME, ts);
+    ts->tv_sec += ms / 1000;
+    ts->tv_nsec += (long)(ms % 1000) * 1000000;
+    if (ts->tv_nsec >= 1000000000) {
+        ts->tv_sec++;
+        ts->tv_nsec -= 1000000000;
+    }
+}
+
+static int64_t mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int probe_disk(const moncheck_t *k, char **value)
+{
+    struct statvfs sv;
+    double used, inodes = 0, v;
+    int st;
+    if (statvfs(k->target, &sv) < 0) {
+        *value = xasprintf("%s: %s", k->target, strerror(errno));
+        return MON_CRIT;
+    }
+    used = sv.f_blocks ? 100.0 * (double)(sv.f_blocks - sv.f_bfree) / (double)(sv.f_blocks - sv.f_bfree + sv.f_bavail)
+                       : 0;
+    if (sv.f_files)
+        inodes = 100.0 * (double)(sv.f_files - sv.f_ffree) / (double)sv.f_files;
+    v = used > inodes ? used : inodes;
+    st = mon_grade(k, v);
+    *value = xasprintf("%.0f%% used, %.0f%% of inodes, %.1f GiB free", used, inodes,
+                       (double)sv.f_bavail * (double)sv.f_frsize / (1024.0 * 1024 * 1024));
+    return st;
+}
+
+static int probe_mem(const moncheck_t *k, char **value)
+{
+    char *text = read_file("/proc/meminfo", NULL), *p;
+    double total = 0, avail = -1, used;
+    if (!text) {
+        *value = xasprintf("/proc/meminfo: %s", strerror(errno));
+        return MON_CRIT;
+    }
+    if ((p = strstr(text, "MemTotal:")))
+        total = strtod(p + 9, NULL);
+    if ((p = strstr(text, "MemAvailable:")))
+        avail = strtod(p + 13, NULL);
+    free(text);
+    if (total <= 0 || avail < 0) {
+        *value = xstrdup("no MemTotal or MemAvailable in /proc/meminfo");
+        return MON_CRIT;
+    }
+    used = 100.0 * (total - avail) / total;
+    *value = xasprintf("%.0f%% used of %.1f GiB", used, total / (1024.0 * 1024));
+    return mon_grade(k, used);
+}
+
+static int probe_load(const moncheck_t *k, char **value)
+{
+    double l[3];
+    int i = !strcmp(k->target, "15m") ? 2 : !strcmp(k->target, "5m") ? 1 : 0, cpus = get_nprocs();
+    if (getloadavg(l, 3) < 3) {
+        *value = xstrdup("no load average");
+        return MON_CRIT;
+    }
+    if (cpus < 1)
+        cpus = 1;
+    *value = xasprintf("%.2f per CPU (load %.2f, %d CPU%s)", l[i] / cpus, l[i], cpus, cpus == 1 ? "" : "s");
+    return mon_grade(k, l[i] / cpus);
+}
+
+static int probe_svc(const moncheck_t *k, char **value)
+{
+    char *out = NULL;
+    int rc = systemctl("is-active", k->target, NULL, &out), st;
+    char *s = trim(out);
+    if (rc == 0)
+        st = MON_OK;
+    else if (!strcmp(s, "activating") || !strcmp(s, "reloading") || !strcmp(s, "deactivating"))
+        st = MON_WARN;
+    else
+        st = MON_CRIT;
+    *value = xstrdup(*s ? s : rc == 0 ? "active" : "not active");
+    free(out);
+    return st;
+}
+
+static int probe_tcp(const moncheck_t *k, char **value)
+{
+    char *spec = xstrdup(k->target), *colon = strrchr(spec, ':'), *host = spec;
+    struct addrinfo hints = {0}, *res = NULL, *ai;
+    int64_t t0 = mono_ms(), ms;
+    int fd = -1, r, e = 0;
+    *colon = 0;
+    if (host[0] == '[') {
+        host++;
+        if (*host && host[strlen(host) - 1] == ']')
+            host[strlen(host) - 1] = 0;
+    }
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    r = getaddrinfo(host, colon + 1, &hints, &res);
+    if (r != 0) {
+        *value = xasprintf("%s: %s", host, gai_strerror(r));
+        free(spec);
+        return MON_CRIT;
+    }
+    for (ai = res; ai; ai = ai->ai_next) {
+        socklen_t el = sizeof e;
+        int wait = k->timeout_ms - (int)(mono_ms() - t0);
+        e = 0;
+        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            e = errno;
+            continue;
+        }
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0 ||
+            (errno == EINPROGRESS && io_wait(fd, POLLOUT, wait > 0 ? wait : 0) == 0 &&
+             getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) == 0 && e == 0))
+            break;
+        if (!e)
+            e = errno;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    free(spec);
+    ms = mono_ms() - t0;
+    if (fd < 0) {
+        *value = xasprintf("cannot connect: %s", e == ETIMEDOUT ? "timed out" : strerror(e));
+        return MON_CRIT;
+    }
+    close(fd);
+    *value = xasprintf("connected in %lld ms", (long long)ms);
+    return mon_grade(k, (double)ms);
+}
+
+static int probe_http(const moncheck_t *k, char **value)
+{
+    http_resp_t r;
+    char *err = NULL;
+    int64_t t0 = mono_ms(), ms;
+    int st;
+    if (http_request("GET", k->target, NULL, NULL, 0, k->timeout_ms, &r, &err) < 0) {
+        *value = err;
+        return MON_CRIT;
+    }
+    ms = mono_ms() - t0;
+    if (!mon_expect_ok(k->expect, r.status)) {
+        *value = xasprintf("HTTP %d in %lld ms, expected %s", r.status, (long long)ms, *k->expect ? k->expect : "below 400");
+        st = MON_CRIT;
+    } else {
+        *value = xasprintf("HTTP %d in %lld ms", r.status, (long long)ms);
+        st = mon_grade(k, (double)ms);
+    }
+    http_resp_free(&r);
+    return st;
+}
+
+static int probe_haproxy(const moncheck_t *k, char **value)
+{
+    char *be = NULL, *out = NULL, *err = NULL, *save = NULL;
+    int at_least = 1, c_status = -1, down = 0;
+    sb_t names = {0};
+    mon_haproxy_parse(k->target, &be, &at_least);
+    if (haproxy_cmd("show stat", &out, &err) < 0) {
+        *value = err;
+        free(be);
+        return MON_CRIT;
+    }
+    for (char *l = strtok_r(out, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
+        char *f[64], *s2 = NULL;
+        int n = 0;
+        if (l[0] == '#') {
+            for (char *t = strtok_r(l + 1, ",", &s2); t && n < 64; t = strtok_r(NULL, ",", &s2), n++) {
+                while (*t == ' ')
+                    t++;
+                if (!strcmp(t, "status"))
+                    c_status = n;
+            }
+            continue;
+        }
+        f[n++] = l;
+        for (char *p = l; *p && n < 64; p++)
+            if (*p == ',') {
+                *p = 0;
+                f[n++] = p + 1;
+            }
+        if (c_status < 0 || n <= c_status || !strcmp(f[1], "FRONTEND") || !strcmp(f[1], "BACKEND"))
+            continue;
+        if (be && strcmp(f[0], be))
+            continue;
+        if (!strncmp(f[c_status], "DOWN", 4)) {
+            if (down++ < 5)
+                sb_addf(&names, "%s%s/%s", down > 1 ? ", " : "", f[0], f[1]);
+        }
+    }
+    free(out);
+    if (c_status < 0) {
+        *value = xstrdup("HAProxy's show stat has no status column");
+        free(be);
+        sb_free(&names);
+        return MON_CRIT;
+    }
+    *value = down ? xasprintf("%d down: %s%s", down, names.s, down > 5 ? ", ..." : "") : xstrdup("none down");
+    free(be);
+    sb_free(&names);
+    return down >= at_least ? MON_CRIT : MON_OK;
+}
+
+/* the command in a shell of its own process group: killed whole at the timeout */
+static int probe_cmd(const moncheck_t *k, char **value)
+{
+    int p[2], st = 0, timed_out = 0;
+    int64_t deadline = mono_ms() + k->timeout_ms;
+    sb_t b = {0};
+    pid_t pid;
+    if (pipe2(p, O_CLOEXEC) < 0) {
+        *value = xasprintf("pipe: %s", strerror(errno));
+        return MON_CRIT;
+    }
+    pid = fork();
+    if (pid == 0) {
+        int nul = open("/dev/null", O_RDONLY);
+        setpgid(0, 0);
+        dup2(nul, 0);
+        dup2(p[1], 1);
+        dup2(p[1], 2);
+        execl("/bin/sh", "sh", "-c", k->target, (char *)NULL);
+        _exit(127);
+    }
+    close(p[1]);
+    if (pid < 0) {
+        close(p[0]);
+        *value = xasprintf("fork: %s", strerror(errno));
+        return MON_CRIT;
+    }
+    setpgid(pid, pid);
+    for (;;) {
+        struct pollfd pf = {p[0], POLLIN, 0};
+        int left = (int)(deadline - mono_ms()), r;
+        char buf[1024];
+        ssize_t n;
+        if (left <= 0) {
+            timed_out = 1;
+            break;
+        }
+        r = poll(&pf, 1, left);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0) {
+            timed_out = r == 0;
+            break;
+        }
+        n = read(p[0], buf, sizeof buf);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        if (b.len < 65536)
+            sb_addn(&b, buf, (size_t)n);
+    }
+    close(p[0]);
+    if (timed_out)
+        kill(-pid, SIGKILL);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+        ;
+    if (timed_out) {
+        sb_free(&b);
+        *value = xasprintf("timed out after %d ms", k->timeout_ms);
+        return MON_CRIT;
+    }
+    {
+        char *out = sb_take(&b), *nl = strchr(out, '\n');
+        int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+        if (nl)
+            *nl = 0;
+        trim(out);
+        if (strlen(out) > 200)
+            out[200] = 0;
+        *value = *out ? xstrdup(out) : xasprintf("exit %d", code);
+        if (code >= 3 && *out) {
+            char *v = xasprintf("%s (exit %d)", *value, code);
+            free(*value);
+            *value = v;
+        }
+        free(out);
+        return code == 0 ? MON_OK : code == 2 ? MON_CRIT : code == 127 ? MON_CRIT : MON_WARN;
+    }
+}
+
+static int probe(const moncheck_t *k, char **value)
+{
+    const char *kd = k->kind;
+    return !strcmp(kd, "disk")      ? probe_disk(k, value)
+           : !strcmp(kd, "mem")     ? probe_mem(k, value)
+           : !strcmp(kd, "load")    ? probe_load(k, value)
+           : !strcmp(kd, "svc")     ? probe_svc(k, value)
+           : !strcmp(kd, "tcp")     ? probe_tcp(k, value)
+           : !strcmp(kd, "http")    ? probe_http(k, value)
+           : !strcmp(kd, "haproxy") ? probe_haproxy(k, value)
+           : !strcmp(kd, "cmd")     ? probe_cmd(k, value)
+                                    : (*value = xasprintf("unknown kind %s", kd), MON_WARN);
+}
+
+static void *check_thread(void *arg)
+{
+    mcheck_t *k = arg;
+    for (;;) {
+        char *value = NULL;
+        int st = probe(&k->def, &value), stop;
+        struct timespec dl;
+        pthread_mutex_lock(&mon_lock);
+        if (k->stop) {
+            pthread_mutex_unlock(&mon_lock);
+            free(value);
+            break;
+        }
+        k->checked = wall_ms();
+        if (st != k->state) {
+            k->state = st;
+            k->since = k->checked;
+            pthread_cond_broadcast(&mon_cond);
+        }
+        free(k->value);
+        k->value = value;
+        deadline_in(&dl, k->def.every_ms);
+        while (!k->stop && pthread_cond_timedwait(&mon_wake, &mon_lock, &dl) != ETIMEDOUT)
+            ;
+        stop = k->stop;
+        pthread_mutex_unlock(&mon_lock);
+        if (stop)
+            break;
+    }
+    mon_checks_free(&k->def, 1);
+    free(k->value);
+    free(k);
+    return NULL;
+}
+
+static int summary_ms(void)
+{
+    const char *e = getenv("CNCD_MON_SUMMARY_MS");
+    return e && atoi(e) > 0 ? atoi(e) : MON_SUMMARY_MS;
+}
+
+static void add_state(tlv_t *t, mcheck_t *k)
+{
+    tlv_t c = {0};
+    char n[24];
+    tlv_add_str(&c, 1, k->def.name);
+    tlv_add_u32(&c, 2, (uint32_t)k->state);
+    tlv_add_str(&c, 3, k->value ? k->value : "");
+    snprintf(n, sizeof n, "%lld", (long long)k->since);
+    tlv_add_str(&c, 4, n);
+    snprintf(n, sizeof n, "%lld", (long long)k->checked);
+    tlv_add_str(&c, 5, n);
+    tlv_add(t, 1, c.buf, c.len);
+    tlv_free(&c);
+    k->reported = k->state;
+}
+
+static void *reporter(void *arg)
+{
+    int64_t next_summary = 0;
+    pthread_mutex_lock(&mon_lock);
+    for (;;) {
+        int64_t now = mono_ms();
+        int changed = 0, summary;
+        struct timespec dl;
+        for (mcheck_t *k = mchecks; k; k = k->next)
+            if (k->state >= 0 && k->state != k->reported)
+                changed = 1;
+        summary = mon_conn && (mon_fresh || now >= next_summary);
+        if (mon_conn && (changed || summary)) {
+            tlv_t t = {0};
+            char clock[24];
+            conn_t *c = mon_conn;
+            snprintf(clock, sizeof clock, "%lld", (long long)wall_ms());
+            tlv_add_str(&t, 9, clock);
+            tlv_add_str(&t, 10, summary ? "summary" : "change");
+            for (mcheck_t *k = mchecks; k; k = k->next)
+                if (k->state >= 0 && (summary || k->state != k->reported))
+                    add_state(&t, k);
+            mon_fresh = 0;
+            if (summary)
+                next_summary = now + summary_ms();
+            mon_sending = 1;
+            pthread_mutex_unlock(&mon_lock);
+            conn_send(c, MSG_CHECK, 0, t.buf, t.len); /* a failure ends the session; the next one gets a summary */
+            tlv_free(&t);
+            pthread_mutex_lock(&mon_lock);
+            mon_sending = 0;
+            pthread_cond_broadcast(&mon_cond);
+            continue;
+        }
+        deadline_in(&dl, mon_conn ? (next_summary > now ? next_summary - now : 1) : 3600000);
+        pthread_cond_timedwait(&mon_cond, &mon_lock, &dl);
+    }
+    return NULL;
+}
+
+/* the controller's CHECKS: the set this node runs from now on */
+static void mon_set(const msg_t *m)
+{
+    moncheck_t *defs;
+    int n = mon_checks_decode(m->body, m->len, &defs), *keep = xcalloc((size_t)n + 1, sizeof(int));
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&at, 256 * 1024);
+    pthread_mutex_lock(&mon_lock);
+    for (mcheck_t **pp = &mchecks; *pp;) {
+        mcheck_t *k = *pp;
+        int i;
+        for (i = 0; i < n; i++)
+            if (!keep[i] && mon_check_eq(&k->def, &defs[i]))
+                break;
+        if (i < n) {
+            keep[i] = 1;
+            pp = &k->next;
+        } else {
+            *pp = k->next;
+            k->stop = 1;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        mcheck_t *k, **tail;
+        pthread_t th;
+        if (keep[i])
+            continue;
+        k = xcalloc(1, sizeof *k);
+        k->def = defs[i];
+        memset(&defs[i], 0, sizeof defs[i]);
+        k->state = k->reported = -1;
+        if (pthread_create(&th, &at, check_thread, k) != 0) {
+            fprintf(stderr, "cncd: cannot start check %s: %s\n", k->def.name, strerror(errno));
+            mon_checks_free(&k->def, 1);
+            free(k);
+            continue;
+        }
+        for (tail = &mchecks; *tail; tail = &(*tail)->next) /* in the controller's order */
+            ;
+        *tail = k;
+    }
+    if (!mon_started) {
+        pthread_t th;
+        if (pthread_create(&th, &at, reporter, NULL) == 0)
+            mon_started = 1;
+    }
+    mon_fresh = 1; /* the controller learns at once which checks are gone */
+    pthread_cond_broadcast(&mon_wake);
+    pthread_cond_broadcast(&mon_cond);
+    pthread_mutex_unlock(&mon_lock);
+    pthread_attr_destroy(&at);
+    mon_checks_free(defs, n);
+    free(defs);
+    free(keep);
+}
+
+static void mon_attach(conn_t *c)
+{
+    pthread_mutex_lock(&mon_lock);
+    mon_conn = c;
+    mon_fresh = 1;
+    pthread_cond_broadcast(&mon_cond);
+    pthread_mutex_unlock(&mon_lock);
+}
+
+/* before the connection closes: the reporter is not sending on it */
+static void mon_detach(void)
+{
+    pthread_mutex_lock(&mon_lock);
+    mon_conn = NULL;
+    while (mon_sending)
+        pthread_cond_wait(&mon_cond, &mon_lock);
+    pthread_mutex_unlock(&mon_lock);
+}
+
 /* one connection: hello, facts; then answer until it drops. 0 ok, -1 failed */
 static int session(controller_t *ctl, int once, char **err)
 {
@@ -1415,12 +1931,27 @@ static int session(controller_t *ctl, int once, char **err)
     msg_t m;
     tlv_t t = {0};
     strv_t fp = {0}, fv = {0};
+    int checks = 0;
 
     if (connect_controller(&c, ctl, err) < 0)
         return -1;
     tlv_add_str(&t, 1, "cncd " CNCD_VERSION);
+    if (!once) { /* --once reports facts and goes: it runs no checks */
+        char clock[24];
+        tlv_add_str(&t, 2, "checks");
+        snprintf(clock, sizeof clock, "%lld", (long long)wall_ms());
+        tlv_add_str(&t, 3, clock);
+    }
     if (request(&c, MSG_HELLO, &t, MSG_HELLO, &m, err) < 0)
         goto fail;
+    for (int i = 0;; i++) { /* what the controller takes */
+        char *cap = tlv_get_str(m.body, m.len, 4, i);
+        if (!cap)
+            break;
+        if (!strcmp(cap, "checks"))
+            checks = 1;
+        free(cap);
+    }
     tlv_free(&t);
     msg_free(&m);
 
@@ -1446,6 +1977,8 @@ static int session(controller_t *ctl, int once, char **err)
         return 0;
     }
     fprintf(stderr, "cncd: connected to %s as %s\n", ctl->addr, ctl->node ? ctl->node : "?");
+    if (checks)
+        mon_attach(&c);
     while (conn_recv(&c, &m) == 0) {
         if (m.type == MSG_PING) {
             conn_send(&c, MSG_PONG, m.stream, m.body, m.len);
@@ -1461,6 +1994,8 @@ static int session(controller_t *ctl, int once, char **err)
             handle_step(&c, &m);
         } else if (m.type == MSG_LOGQ) {
             handle_logq(&c, ctl, &m);
+        } else if (m.type == MSG_CHECKS) {
+            mon_set(&m);
         } else {
             t.len = 0;
             tlv_add_str(&t, 1, "this agent does not handle that message yet");
@@ -1468,6 +2003,7 @@ static int session(controller_t *ctl, int once, char **err)
         }
         msg_free(&m);
     }
+    mon_detach();
     tlv_free(&t);
     conn_close(&c);
     *err = xstrdup("connection to the controller lost");

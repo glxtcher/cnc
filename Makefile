@@ -14,7 +14,7 @@ LDFLAGS ?=
 CNC_CFLAGS := -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Wshadow -Wno-unused-parameter
 
 BUILD   := build
-SRC     := src/util.c src/sha256.c src/model.c src/resolve.c src/journal.c src/snapshot.c src/backup.c src/gz.c src/logparse.c src/logread.c src/logsrc.c src/logwire.c src/logpull.c src/session.c src/apply.c src/noise.c src/conn.c src/io.c \
+SRC     := src/util.c src/sha256.c src/model.c src/resolve.c src/journal.c src/snapshot.c src/backup.c src/gz.c src/logparse.c src/logread.c src/logsrc.c src/logwire.c src/logpull.c src/session.c src/mon.c src/http.c src/apply.c src/noise.c src/conn.c src/io.c \
            src/agents.c src/serve.c src/ctl.c
 OBJ     := $(SRC:src/%.c=$(BUILD)/%.o) $(BUILD)/monocypher.o $(BUILD)/tp.o
 LIBS    := -lm -pthread -ldl

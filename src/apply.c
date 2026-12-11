@@ -308,7 +308,15 @@ static int finish_value(const kvlist_t *st, const char *value, char **out, char 
     return 0;
 }
 
-/* the node's desired state with every value final; facts (hw.* and reported ones) and cnc.* are left out */
+/* cnc's own settings, which take effect without an apply: checks, log sources, analysis */
+static int cnc_own(const char *path)
+{
+    return !strncmp(path, "cnc.", 4) || !strncmp(path, "mon.", 4) || !strncmp(path, "logs.", 5) ||
+           !strncmp(path, "analyse.", 8);
+}
+
+/* the node's desired state with every value final; facts (hw.* and reported ones) and cnc's own
+ * settings are left out */
 static int desired_state(cluster_t *c, const node_t *nd, kvlist_t *out, char **err)
 {
     kvlist_t st;
@@ -318,9 +326,9 @@ static int desired_state(cluster_t *c, const node_t *nd, kvlist_t *out, char **e
     out->n = 0;
     for (int i = 0; i < st.n; i++) {
         char *v;
-        /* facts describe the node; cnc.* is for cnc itself */
-        if (!strncmp(st.v[i].path, "hw.", 3) || !strcmp(st.v[i].path, "hw") ||
-            !strncmp(st.v[i].path, "cnc.", 4) || (st.v[i].origin && !strncmp(st.v[i].origin, "fact ", 5)))
+        /* facts describe the node; cnc.*, mon.*, logs.* and analyse.* are for cnc itself */
+        if (!strncmp(st.v[i].path, "hw.", 3) || !strcmp(st.v[i].path, "hw") || cnc_own(st.v[i].path) ||
+            (st.v[i].origin && !strncmp(st.v[i].origin, "fact ", 5)))
             continue;
         if (finish_value(&st, st.v[i].value, &v, err) < 0) {
             char *e = xasprintf("%s: %s", st.v[i].path, *err);
