@@ -1779,7 +1779,8 @@ static int cmd_maint(const opts_t *o, const char *cluster, int on)
         apply_nodes(&s.c, lbs, nlb, &ao, &ar);
         /* after the runtime steps already in r */
         r.res = xrealloc(r.res, sizeof(op_t) * (size_t)(r.nres + ar.nres + 1));
-        memcpy(r.res + r.nres, ar.res, sizeof(op_t) * (size_t)ar.nres);
+        if (ar.nres) /* ar.res is NULL when nothing was applied */
+            memcpy(r.res + r.nres, ar.res, sizeof(op_t) * (size_t)ar.nres);
         r.nres += ar.nres;
         r.nodes_changed += ar.nodes_changed;
         r.nodes_failed += ar.nodes_failed;
@@ -3305,7 +3306,8 @@ static int analyse_fetch(const opts_t *o, const char *cluster)
     f.nodes = p.nodes;
     if (logpull(s.dir, p.ports, p.nodes, p.n, &p.q, fetch_rec, &f, &err) < 0)
         die("%s", err);
-    qsort(f.v, f.n, sizeof *f.v, frec_cmp);
+    if (f.n) /* f.v is NULL when no record came back */
+        qsort(f.v, f.n, sizeof *f.v, frec_cmp);
     for (size_t i = 0; i < f.n; i++) {
         const frec_t *x = &f.v[i];
         const pullnode_t *nd = &p.nodes[x->node];
