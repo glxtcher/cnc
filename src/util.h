@@ -33,6 +33,7 @@ void sb_add(sb_t *b, const char *s);
 void sb_addc(sb_t *b, char c);
 void sb_addf(sb_t *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 char *sb_take(sb_t *b); /* returns the string (never NULL) and resets b */
+void json_str(sb_t *b, const char *s); /* a JSON string, quoted and escaped; NULL gives null */
 void sb_free(sb_t *b);
 
 /* growable array of strings */
