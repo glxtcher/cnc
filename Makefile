@@ -66,9 +66,12 @@ e2e: bin/cnc bin/cncd
 confctl-test:
 	cd vendor/confctl && python3 -m unittest discover -s tests -q
 
+# -fno-sanitize-recover: the first sanitizer report fails the run. With
+# recovery on, a report only printed and the test went on (and gcc warned about
+# the null-argument path that UBSan's recovery leaves behind, apply.c "--%s").
 check:
 	$(MAKE) clean
-	$(MAKE) unit e2e CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-format-truncation" \
+	$(MAKE) unit e2e CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wno-format-truncation" \
 	             LDFLAGS="-fsanitize=address,undefined"
 
 install: bin/cnc bin/cncd
