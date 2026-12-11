@@ -28,9 +28,9 @@ cnc plan                # what apply would change, per node and layer
 cnc apply -i            # do it; the result per node goes into the log
 ```
 
-Until the agent exists, nodes are simulated: each is a directory that stands
-for its root, `$CNC_HOME/<cluster>/sim/<group>.<index>/`. Layers with a module
-today:
+A node with an enrolled agent (see Agents) is changed through it. Every other
+node is simulated: a directory that stands for its root,
+`$CNC_HOME/<cluster>/sim/<group>.<index>/`. Layers with a module today:
 
 | Layer | Written as |
 | --- | --- |
@@ -133,9 +133,21 @@ and `cnc get --origin` says `fact app[3]`. When facts change (more memory, a
 new NIC), the change goes into the log.
 
 ```sh
-cnc agents              # per node: key, last contact and from where, number of facts
+cnc agents              # per node: key, online now, last contact and from where, facts
 cnc log app[3]          # enrollment, revocation and fact changes are records too
 ```
+
+**Apply through the agent.** confctl runs on the controller, so nodes need no
+python. `cnc apply` fetches the files a change touches (an app's config files
+and the ones it includes, never whole directories: keys stay on the node)
+into a staging root, changes them there exactly as on a simulated node, and
+sends the agent what differs, each file with the hash of what was read. The
+agent writes nothing if any of them changed on the node since; otherwise it
+writes them and does the reloads confctl asked for (a restart where a reload
+does not apply the change, such as a new port). If a reload fails, the old
+files go back. Either way the result is in the log, and what did not apply
+stays pending in `cnc status`. `cnc apply` needs `cnc serve` running: it hands
+the agent its work over `$CNC_HOME/<cluster>/serve.sock`.
 
 `cnc serve` runs one libtp task per connection on a few threads. A task
 waiting on its socket is suspended and its thread runs other tasks, so idle
@@ -161,8 +173,7 @@ for enrolled agents, `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2b` with a one-time
 token for enrollment), then framed, typed messages with TLV bodies
 (`src/conn.h`). The Noise code passes cacophony's test vectors.
 
-The agent enrolls, reports facts, reads values and completes addresses over
-it (`cnc serve`, `cncd`).
+The agent enrolls, reports facts, reads values, completes addresses and
+applies changes over it (`cnc serve`, `cncd`).
 
-Next: apply over the protocol (the agent runs confctl on the node), then
-maintenance (drain, rolling restarts, node replacement).
+Next: maintenance (drain, rolling restarts, node replacement).

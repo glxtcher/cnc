@@ -1,8 +1,10 @@
 /* apply.h - bring nodes to their desired state
  *
- * Until the agent exists, a node is simulated by a directory that stands
- * for its root: $CNC_HOME/<cluster>/sim/<group>.<index>/etc/... (no brackets:
- * confctl globs its default paths). The
+ * A node with an enrolled agent is changed through it: its files are fetched
+ * into a staging root, changed there, and what differs is sent back (apply.c).
+ * Any other node is simulated by a directory that stands for its root:
+ * $CNC_HOME/<cluster>/sim/<group>.<index>/etc/... (no brackets: confctl globs
+ * its default paths). The
  * controller keeps what it last applied to each node in
  * $CNC_HOME/<cluster>/nodes/<group>.<index>.applied, so a plan is the
  * difference between that and what the node should have now.

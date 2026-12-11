@@ -12,7 +12,8 @@ CNC_USER=tester
 export CNC_HOME CNC_USER
 unset CNC_CLUSTER
 server=
-trap '[ -n "$server" ] && kill $server 2>/dev/null; rm -rf "$CNC_HOME"' EXIT
+agent=
+trap '[ -n "$agent" ] && kill $agent 2>/dev/null; [ -n "$server" ] && kill $server 2>/dev/null; rm -rf "$CNC_HOME"' EXIT
 
 pass=0
 fail=0
@@ -274,7 +275,8 @@ case $out in *"add node web[0] web-1"*"cncd enroll "*) ok ;; *) bad "enroll"; ec
 token=$(printf '%s\n' "$out" | awk '$1 == "cncd" && $2 == "enroll" {print $4}')
 f set web[0].hw.ram 8G -i >/dev/null
 
-f serve --listen 127.0.0.1:0 >"$CNC_HOME/serve.out" 2>"$CNC_HOME/serve.log" &
+# started directly, not through f(): $! must be the server itself, or kill misses it
+"$CNC" -c farm serve --listen 127.0.0.1:0 >"$CNC_HOME/serve.out" 2>"$CNC_HOME/serve.log" &
 server=$!
 port=
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -334,6 +336,85 @@ f revoke web[0] -i >/dev/null
 contains "revoked key rejected" "unknown agent key" d run --once
 contains "revoke logged" "revoked: key" f log
 contains "server log" "enrolled as farm.web[0]" cat "$CNC_HOME/serve.log"
+
+# ---- apply through the agent: confctl on the controller, files and reloads on the node ----
+
+if command -v python3 >/dev/null 2>&1; then
+    node=$CNC_HOME/node1
+    mkdir -p "$node/etc/nginx"
+    printf 'worker_processes 2;\n# tuned by hand\nevents {\n    worker_connections 512;\n}\n' > "$node/etc/nginx/nginx.conf"
+    cat > "$CNC_HOME/systemctl" <<EOF
+#!/bin/sh
+echo "\$*" >> "$CNC_HOME/systemctl.log"
+[ "\$1" = is-active ] && exit 0
+[ -f "$CNC_HOME/reload-fails" ] && { echo "Job for \$2 failed"; exit 1; }
+exit 0
+EOF
+    chmod +x "$CNC_HOME/systemctl"
+    out=$(f enroll db db-1 -i)
+    tok=$(printf '%s\n' "$out" | awk '$1 == "cncd" && $2 == "enroll" {print $4}')
+    a() { CNCD_HOME=$CNC_HOME/agent1 CNCD_ROOT=$node CNCD_SYSTEMCTL=$CNC_HOME/systemctl "$CNCD" "$@"; }
+    a enroll "$ctl" "$tok" >/dev/null || bad "enroll db[0]"
+    CNCD_HOME=$CNC_HOME/agent1 CNCD_ROOT=$node CNCD_SYSTEMCTL=$CNC_HOME/systemctl "$CNCD" run 2>"$CNC_HOME/agent1.log" &
+    agent=$!
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        f agents db | grep -q ' yes ' && break
+        sleep 0.2
+    done
+    contains "agent online" " yes " f agents db
+    f set db.nginx.worker_processes 4 -i >/dev/null
+    f set db.nginx.http.server[example.com].listen 80 -i >/dev/null
+    f set db[0].sysctl.vm.swappiness 10 -i >/dev/null
+    contains "plan through the agent" "farm.db[0] db-1 (agent)" f plan db
+    out=$(f apply db -i 2>&1)
+    case $out in *"node: wrote /etc/nginx/nginx.conf"*"node: reloaded nginx"*"1 node changed, 0 failed"*) ok ;;
+        *) bad "apply through the agent"; echo "$out" >&2 ;; esac
+    contains "file on the node" "listen 80;" cat "$node/etc/nginx/nginx.conf"
+    contains "hand edit kept" "# tuned by hand" cat "$node/etc/nginx/nginx.conf"
+    contains "host module on the node" "vm.swappiness = 10" cat "$node/etc/sysctl.d/90-cnc.conf"
+    contains "reload asked by confctl" "reload nginx" cat "$CNC_HOME/systemctl.log"
+    contains "sysctl applied" "restart systemd-sysctl" cat "$CNC_HOME/systemctl.log"
+    contains "up to date" "up to date" f status db
+    contains "agent keeps the record" "record " cat "$CNC_HOME/agent1/applied"
+    [ -d "$CNC_HOME/farm/stage/db.0" ] && bad "staging root left behind"
+
+    # a reload that fails puts the old files back, and the change stays pending
+    touch "$CNC_HOME/reload-fails"
+    f set db.nginx.worker_processes 8 -i >/dev/null
+    contains "failed reload" "the files were put back" f apply db -i
+    contains "old file back" "worker_processes 4;" cat "$node/etc/nginx/nginx.conf"
+    contains "still pending" "1 setting" f status db
+    rm -f "$CNC_HOME/reload-fails"
+
+    # a file changed on the node after cnc read it: nothing is written
+    cat > "$CNC_HOME/confctl-then-drift" <<EOF
+#!/bin/sh
+echo '# changed meanwhile' >> "$node/etc/nginx/nginx.conf"
+exec "$(cd "$(dirname "$CNC")/.." && pwd)/vendor/confctl/bin/confctl" "\$@"
+EOF
+    chmod +x "$CNC_HOME/confctl-then-drift"
+    contains "drift refused" "changed on the node since cnc read it" env CNC_CONFCTL="$CNC_HOME/confctl-then-drift" "$CNC" -c farm apply db -i
+    contains "drift: old value kept" "worker_processes 4;" cat "$node/etc/nginx/nginx.conf"
+    out=$(f apply db -i 2>&1)
+    case $out in *"0 failed"*) ok ;; *) bad "apply after drift"; echo "$out" >&2 ;; esac
+    contains "applied after drift" "worker_processes 8;" cat "$node/etc/nginx/nginx.conf"
+    contains "drift kept" "# changed meanwhile" cat "$node/etc/nginx/nginx.conf"
+
+    # the agent gone, then the server gone: nothing changes, it stays pending
+    kill $agent 2>/dev/null
+    wait $agent 2>/dev/null
+    agent=
+    f set db.nginx.worker_processes 6 -i >/dev/null
+    contains "agent offline" "is not connected" f apply db -i
+    contains "offline stays pending" "1 setting" f status db
+    kill $server 2>/dev/null
+    wait $server 2>/dev/null
+    server=
+    contains "server down" "cnc serve is not running" f plan db
+    contains "online unknown" "(online is ?" f agents
+else
+    bad "python3 missing"
+fi
 kill $server 2>/dev/null
 server=
 

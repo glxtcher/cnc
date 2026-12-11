@@ -6,6 +6,13 @@
  *   cncd complete WORD       completion candidates for an address, from the controller
  *   cncd facts               the facts this node reports
  *
+ * The controller sends finished files: confctl runs on the controller, so a
+ * node needs no python. A file is written only if it is still what the
+ * controller read; when a reload fails, the old files go back.
+ *
+ * Environment: CNCD_ROOT puts the node's /etc under another directory (tests),
+ * CNCD_SYSTEMCTL is the systemctl to run (default "systemctl").
+ *
  * Files in CNCD_HOME (default /var/lib/cncd):
  *   agent.key     this agent's private key, hex (0600)
  *   controller    where the controller is and its public key, written by enroll
@@ -15,10 +22,13 @@
 #include "agents.h"
 #include "conn.h"
 #include "io.h"
+#include "sha256.h"
 #include "util.h"
 #include "../vendor/monocypher/monocypher.h"
 
 #include <dirent.h>
+#include <glob.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -361,6 +371,318 @@ static void gather_facts(strv_t *p, strv_t *v)
     }
 }
 
+/* ---- files and actions the controller sends ---- */
+
+#define FETCH_MAX_FILE (4u << 20)
+#define FETCH_MAX_ALL (32u << 20)
+
+static const char *node_root(void)
+{
+    const char *r = getenv("CNCD_ROOT");
+    return r ? r : "";
+}
+
+/* the agent touches files under /etc only, by plain absolute paths */
+static int path_ok(const char *p, int glob_ok)
+{
+    if (strncmp(p, "/etc/", 5) || strstr(p, "/../") || strstr(p, "/./") || strstr(p, "//") ||
+        p[strlen(p) - 1] == '/' || strlen(p) > 1024)
+        return 0;
+    if (!glob_ok && strpbrk(p, "*?["))
+        return 0;
+    return 1;
+}
+
+static void handle_fetch(conn_t *c, msg_t *m)
+{
+    tlv_t t = {0};
+    size_t total = 0, rl = strlen(node_root());
+    for (int i = 0;; i++) {
+        char *pat = tlv_get_str(m->body, m->len, 1, i), *full;
+        glob_t g;
+        if (!pat)
+            break;
+        if (!path_ok(pat, 1)) {
+            free(pat);
+            continue;
+        }
+        full = xasprintf("%s%s", node_root(), pat);
+        if (glob(full, 0, NULL, &g) == 0) {
+            for (size_t k = 0; k < g.gl_pathc; k++) {
+                struct stat st;
+                char *data;
+                size_t len;
+                if (stat(g.gl_pathv[k], &st) < 0 || !S_ISREG(st.st_mode) || (size_t)st.st_size > FETCH_MAX_FILE ||
+                    total + (size_t)st.st_size > FETCH_MAX_ALL)
+                    continue;
+                data = read_file(g.gl_pathv[k], &len);
+                if (!data)
+                    continue;
+                tlv_add_str(&t, 1, g.gl_pathv[k] + rl);
+                tlv_add(&t, 2, (const uint8_t *)data, len);
+                tlv_add_u32(&t, 3, (uint32_t)(st.st_mode & 07777));
+                total += len;
+                free(data);
+            }
+            globfree(&g);
+        }
+        free(full);
+        free(pat);
+    }
+    conn_send(c, MSG_FILE, m->stream, t.buf, t.len);
+    tlv_free(&t);
+}
+
+/* runs CNCD_SYSTEMCTL with two arguments; output in *out */
+static int systemctl(const char *a1, const char *a2, const char *a3, char **out)
+{
+    const char *e = getenv("CNCD_SYSTEMCTL");
+    strv_t argv = strv_split(e && *e ? e : "systemctl", ' ');
+    int p[2], st = 0;
+    pid_t pid;
+    sb_t b = {0};
+    char buf[1024];
+    ssize_t n;
+
+    strv_push(&argv, xstrdup(a1));
+    strv_push(&argv, xstrdup(a2));
+    if (a3)
+        strv_push(&argv, xstrdup(a3));
+    strv_push(&argv, NULL);
+    if (pipe(p) < 0) {
+        strv_free(&argv);
+        *out = xstrdup(strerror(errno));
+        return -1;
+    }
+    pid = fork();
+    if (pid == 0) {
+        int nul = open("/dev/null", O_RDONLY);
+        dup2(nul, 0);
+        dup2(p[1], 1);
+        dup2(p[1], 2);
+        close(p[0]);
+        execvp(argv.v[0], argv.v);
+        fprintf(stderr, "cannot run %s: %s\n", argv.v[0], strerror(errno));
+        _exit(127);
+    }
+    close(p[1]);
+    while ((n = read(p[0], buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR))
+        if (n > 0)
+            sb_addn(&b, buf, (size_t)n);
+    close(p[0]);
+    while (pid > 0 && waitpid(pid, &st, 0) < 0 && errno == EINTR)
+        ;
+    argv.n--; /* the NULL */
+    strv_free(&argv);
+    *out = sb_take(&b);
+    return pid > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static int action_ok(const char *a)
+{
+    const char *u;
+    if (!strncmp(a, "reload ", 7) || !strncmp(a, "restart ", 8))
+        u = strchr(a, ' ') + 1;
+    else if (!strncmp(a, "hostname ", 9))
+        u = a + 9;
+    else
+        return 0;
+    if (!*u)
+        return 0;
+    for (; *u; u++)
+        if (!((*u >= 'a' && *u <= 'z') || (*u >= 'A' && *u <= 'Z') || (*u >= '0' && *u <= '9') ||
+              strchr("@._-", *u)))
+            return 0;
+    return 1;
+}
+
+typedef struct {
+    char *path;     /* as the controller names it: /etc/... */
+    char *target;   /* where it is written: under CNCD_ROOT, a symlink followed */
+    char *old;      /* content before, NULL if there was none */
+    size_t old_len;
+    struct stat st; /* of the old one */
+    int written;
+} change_t;
+
+static void put_back(change_t *ch, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (!ch[i].written)
+            continue;
+        if (ch[i].old) {
+            write_file_atomic(ch[i].target, ch[i].old, ch[i].old_len, (int)(ch[i].st.st_mode & 07777));
+            if (chown(ch[i].target, ch[i].st.st_uid, ch[i].st.st_gid) < 0) {
+                /* not root (tests): the owner stays ours */
+            }
+        } else {
+            unlink(ch[i].target);
+        }
+    }
+}
+
+static void mkparents(const char *path)
+{
+    char *p = xstrdup(path);
+    for (char *s = p + 1; *s; s++)
+        if (*s == '/') {
+            *s = 0;
+            mkdir(p, 0755);
+            *s = '/';
+        }
+    free(p);
+}
+
+static void handle_apply(conn_t *c, msg_t *m)
+{
+    uint32_t record = tlv_get_u32(m->body, m->len, 1, 0);
+    change_t *ch = NULL;
+    int n = 0, ok = 1;
+    sb_t detail = {0};
+    tlv_t t = {0};
+
+    /* every file first: still what the controller read? */
+    for (int i = 0; ok; i++) {
+        char *path = tlv_get_str(m->body, m->len, 2, i), *want = tlv_get_str(m->body, m->len, 3, i), *full,
+             have[65] = "";
+        if (!path) {
+            free(want);
+            break;
+        }
+        ch = xrealloc(ch, sizeof(change_t) * (size_t)(n + 1));
+        memset(&ch[n], 0, sizeof ch[n]);
+        ch[n].path = path;
+        n++;
+        if (!path_ok(path, 0) || !want) {
+            sb_addf(&detail, "refused: %s is not a file under /etc", path);
+            ok = 0;
+        } else {
+            full = xasprintf("%s%s", node_root(), path);
+            ch[n - 1].target = realpath(full, NULL);
+            if (!ch[n - 1].target) {
+                ch[n - 1].target = full;
+                full = NULL;
+            } else if (strncmp(ch[n - 1].target, node_root(), strlen(node_root())) ||
+                       !path_ok(ch[n - 1].target + strlen(node_root()), 0)) {
+                sb_addf(&detail, "refused: %s leads outside /etc", path);
+                ok = 0;
+            }
+            free(full);
+            if (ok && lstat(ch[n - 1].target, &ch[n - 1].st) == 0) {
+                ch[n - 1].old = read_file(ch[n - 1].target, &ch[n - 1].old_len);
+                if (ch[n - 1].old)
+                    sha256_hex(ch[n - 1].old, ch[n - 1].old_len, have);
+            }
+            if (ok && strcmp(have, want)) {
+                sb_addf(&detail, "%s changed on the node since cnc read it; nothing was written (cnc plan "
+                                 "shows it again)", path);
+                ok = 0;
+            }
+        }
+        free(want);
+    }
+    for (int j = 0; ok; j++) {
+        char *a = tlv_get_str(m->body, m->len, 6, j);
+        if (!a)
+            break;
+        if (!action_ok(a)) {
+            sb_addf(&detail, "refused: action '%s'", a);
+            ok = 0;
+        }
+        free(a);
+    }
+
+    /* then write them all */
+    for (int i = 0; ok && i < n; i++) {
+        char *op = tlv_get_str(m->body, m->len, 4, i);
+        const uint8_t *data = NULL;
+        size_t len = 0;
+        tlv_get(m->body, m->len, 5, i, &data, &len);
+        if (op && !strcmp(op, "remove")) {
+            if (unlink(ch[i].target) < 0 && errno != ENOENT) {
+                sb_addf(&detail, "cannot remove %s: %s", ch[i].path, strerror(errno));
+                ok = 0;
+            } else {
+                ch[i].written = 1;
+                sb_addf(&detail, "removed %s\n", ch[i].path);
+            }
+        } else {
+            int mode = ch[i].old ? (int)(ch[i].st.st_mode & 07777) : 0644;
+            mkparents(ch[i].target);
+            if (write_file_atomic(ch[i].target, data ? data : (const uint8_t *)"", len, mode) < 0) {
+                sb_addf(&detail, "cannot write %s: %s", ch[i].path, strerror(errno));
+                ok = 0;
+            } else {
+                ch[i].written = 1;
+                if (ch[i].old && chown(ch[i].target, ch[i].st.st_uid, ch[i].st.st_gid) < 0) {
+                    /* not root (tests): the owner stays ours */
+                }
+                sb_addf(&detail, "wrote %s\n", ch[i].path);
+            }
+        }
+        free(op);
+    }
+
+    /* then reload: a failed reload puts the old files back */
+    for (int j = 0; ok; j++) {
+        char *a = tlv_get_str(m->body, m->len, 6, j), *out = NULL, *unit;
+        if (!a)
+            break;
+        unit = strchr(a, ' ') + 1;
+        if (!strncmp(a, "hostname ", 9)) {
+            if (!*node_root() && sethostname(unit, strlen(unit)) < 0)
+                sb_addf(&detail, "hostname %s: %s (it applies at the next boot)\n", unit, strerror(errno));
+            else
+                sb_addf(&detail, "hostname %s\n", unit);
+        } else {
+            char verb[16];
+            snprintf(verb, sizeof verb, "%.*s", (int)(unit - a - 1), a);
+            if (systemctl("is-active", "--quiet", unit, &out) != 0) {
+                sb_addf(&detail, "%s is not running: not %sed (it reads the change when it starts)\n", unit, verb);
+            } else {
+                free(out);
+                out = NULL;
+                if (systemctl(verb, unit, NULL, &out) != 0) {
+                    size_t ol = strlen(out);
+                    while (ol && out[ol - 1] == '\n')
+                        out[--ol] = 0;
+                    sb_addf(&detail, "systemctl %s %s failed: %s; the files were put back", verb, unit, out);
+                    ok = 0;
+                } else {
+                    sb_addf(&detail, "%sed %s\n", verb, unit);
+                }
+            }
+        }
+        free(out);
+        free(a);
+    }
+    if (!ok)
+        put_back(ch, n);
+    else if (record) {
+        char *p = home_file("applied"), *line = xasprintf("record %u\n", record);
+        write_file_atomic(p, line, strlen(line), 0644);
+        free(p);
+        free(line);
+    }
+    fprintf(stderr, "cncd: apply #%u: %s\n", record, ok ? "ok" : "failed");
+
+    tlv_add_str(&t, 1, ok ? "ok" : "failed");
+    {
+        char *d = sb_take(&detail), *save = NULL;
+        for (char *l = strtok_r(d, "\n", &save); l; l = strtok_r(NULL, "\n", &save))
+            tlv_add_str(&t, 2, l);
+        free(d);
+    }
+    conn_send(c, MSG_RESULT, m->stream, t.buf, t.len);
+    tlv_free(&t);
+    for (int i = 0; i < n; i++) {
+        free(ch[i].path);
+        free(ch[i].target);
+        free(ch[i].old);
+    }
+    free(ch);
+}
+
 /* ---- commands ---- */
 
 static int cmd_enroll(int argc, char **argv)
@@ -468,6 +790,10 @@ static int session(controller_t *ctl, int once, char **err)
             char *e = tlv_get_str(m.body, m.len, 1, 0);
             fprintf(stderr, "cncd: controller: %s\n", e ? e : "error");
             free(e);
+        } else if (m.type == MSG_FETCH) {
+            handle_fetch(&c, &m);
+        } else if (m.type == MSG_APPLY) {
+            handle_apply(&c, &m);
         } else {
             t.len = 0;
             tlv_add_str(&t, 1, "this agent does not handle that message yet");
