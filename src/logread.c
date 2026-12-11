@@ -11,7 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 /* ---- finding the files ---- */
 
@@ -484,75 +487,90 @@ static int sdj_field(sdj_t *s, void *j, const char *field, const char **v, size_
     return 0;
 }
 
+/* one entry of the journal at its cursor: 1 if fn stopped, 2 past until, 0 otherwise */
+static int journal_entry(sdj_t *s, void *j, const logquery_t *q, const regex_t *re, uint64_t *seq, logrec_fn fn,
+                         void *ctx, long *passed)
+{
+    uint64_t usec;
+    const char *msg, *pri;
+    size_t ml, pl;
+    logrec_t r;
+    char *cursor = NULL, *text;
+    int rc;
+    if (s->get_realtime(j, &usec) < 0)
+        return 0;
+    if (q->until && (int64_t)(usec / 1000) > q->until)
+        return 2;
+    if (sdj_field(s, j, "MESSAGE", &msg, &ml) < 0) {
+        msg = "";
+        ml = 0;
+    }
+    memset(&r, 0, sizeof r);
+    r.ms = (int64_t)(usec / 1000);
+    r.level = LL_NONE;
+    if (sdj_field(s, j, "PRIORITY", &pri, &pl) == 0 && pl == 1 && isdigit((unsigned char)*pri)) {
+        static const int lv[8] = {LL_CRIT, LL_CRIT, LL_CRIT, LL_ERROR, LL_WARN, LL_NOTICE, LL_INFO, LL_DEBUG};
+        r.level = lv[*pri - '0' > 7 ? 7 : *pri - '0'];
+    }
+    r.seq = (*seq)++;
+    r.file = -1;
+    if (q->since && r.ms < q->since)
+        return 0;
+    if (q->min_level && r.level < q->min_level)
+        return 0;
+    text = xstrndup(msg, ml < LOG_RECORD_MAX ? ml : LOG_RECORD_MAX);
+    if (re && regexec(re, text, 0, NULL, 0) != 0) {
+        free(text);
+        return 0;
+    }
+    s->get_cursor(j, &cursor);
+    r.text = text;
+    r.len = strlen(text);
+    r.cursor = cursor;
+    (*passed)++;
+    rc = fn(ctx, &r);
+    free(cursor); /* malloc'd by libsystemd */
+    free(text);
+    return rc ? 1 : 0;
+}
+
+static int journal_open(sdj_t *s, void **j, const char *unit, const logquery_t *q, char **err)
+{
+    char *match;
+    int rc;
+    if (sdj_load(s, err) < 0)
+        return -1;
+    if ((rc = s->open(j, 1 /* SD_JOURNAL_LOCAL_ONLY */)) < 0) {
+        *err = xasprintf("cannot open the journal: %s", strerror(-rc));
+        dlclose(s->lib);
+        return -1;
+    }
+    match = strchr(unit, '.') ? xasprintf("_SYSTEMD_UNIT=%s", unit) : xasprintf("_SYSTEMD_UNIT=%s.service", unit);
+    s->add_match(*j, match, strlen(match));
+    free(match);
+    if (q->since)
+        s->seek_realtime(*j, (uint64_t)q->since * 1000);
+    else
+        s->seek_head(*j);
+    return 0;
+}
+
 static long scan_journal(const char *unit, const logquery_t *q, logrec_fn fn, void *ctx, char **err)
 {
     sdj_t s;
     void *j = NULL;
-    char *match;
     long passed = 0;
     uint64_t seq = 0;
     regex_t re;
-    int has_re = 0, rc;
+    int has_re = 0;
 
-    if (sdj_load(&s, err) < 0)
+    if (journal_open(&s, &j, unit, q, err) < 0)
         return -1;
-    if ((rc = s.open(&j, 1 /* SD_JOURNAL_LOCAL_ONLY */)) < 0) {
-        *err = xasprintf("cannot open the journal: %s", strerror(-rc));
-        dlclose(s.lib);
-        return -1;
-    }
-    match = strchr(unit, '.') ? xasprintf("_SYSTEMD_UNIT=%s", unit) : xasprintf("_SYSTEMD_UNIT=%s.service", unit);
-    s.add_match(j, match, strlen(match));
-    free(match);
-    if (q->since)
-        s.seek_realtime(j, (uint64_t)q->since * 1000);
-    else
-        s.seek_head(j);
     if (q->grep && regcomp(&re, q->grep, REG_EXTENDED | REG_NOSUB) == 0)
         has_re = 1;
-    while (s.next(j) > 0) {
-        uint64_t usec;
-        const char *msg, *pri;
-        size_t ml, pl;
-        logrec_t r;
-        char *cursor = NULL, *text;
-        if (s.get_realtime(j, &usec) < 0)
-            continue;
-        if (q->until && (int64_t)(usec / 1000) > q->until)
+    while (s.next(j) > 0)
+        if (journal_entry(&s, j, q, has_re ? &re : NULL, &seq, fn, ctx, &passed))
             break;
-        if (sdj_field(&s, j, "MESSAGE", &msg, &ml) < 0) {
-            msg = "";
-            ml = 0;
-        }
-        memset(&r, 0, sizeof r);
-        r.ms = (int64_t)(usec / 1000);
-        r.level = LL_NONE;
-        if (sdj_field(&s, j, "PRIORITY", &pri, &pl) == 0 && pl == 1 && isdigit((unsigned char)*pri)) {
-            static const int lv[8] = {LL_CRIT, LL_CRIT, LL_CRIT, LL_ERROR, LL_WARN, LL_NOTICE, LL_INFO, LL_DEBUG};
-            r.level = lv[*pri - '0' > 7 ? 7 : *pri - '0'];
-        }
-        r.seq = seq++;
-        r.file = -1;
-        if (q->since && r.ms < q->since)
-            continue;
-        if (q->min_level && r.level < q->min_level)
-            continue;
-        text = xstrndup(msg, ml < LOG_RECORD_MAX ? ml : LOG_RECORD_MAX);
-        if (has_re && regexec(&re, text, 0, NULL, 0) != 0) {
-            free(text);
-            continue;
-        }
-        s.get_cursor(j, &cursor);
-        r.text = text;
-        r.len = strlen(text);
-        r.cursor = cursor;
-        passed++;
-        rc = fn(ctx, &r);
-        free(cursor); /* malloc'd by libsystemd */
-        free(text);
-        if (rc)
-            break;
-    }
     if (has_re)
         regfree(&re);
     s.close(j);
@@ -613,4 +631,264 @@ long log_scan(const char *source, const logquery_t *q, logrec_fn fn, void *ctx, 
     logfiles_free(files, n);
     logparser_free(&p);
     return passed;
+}
+
+/* ---- following a source as it is written ---- */
+
+struct logtail {
+    int journal;
+    /* files */
+    logparser_t p;
+    reader_t r;
+    logquery_t q;
+    char *path;          /* the live file, or the pattern */
+    int glob, fd, ifd, idle, live;
+    char *cur;           /* the file read now (the newest, for a pattern) */
+    dev_t dev;
+    ino_t ino;
+    off_t pos;
+    /* journal */
+    sdj_t s;
+    void *j;
+    uint64_t seq;
+    regex_t re;
+    int has_re;
+    logrec_fn fn;
+    void *ctx;
+    long passed;
+};
+
+/* the file to follow: the live one, or a pattern's newest */
+static char *tail_target(logtail_t *t)
+{
+    logfile_t *f;
+    char *e = NULL, *r;
+    int n;
+    if (!t->glob)
+        return xstrdup(t->path);
+    n = logfiles_find(t->path, &f, &e);
+    free(e);
+    if (n <= 0)
+        return NULL;
+    r = xstrdup(f[n - 1].path);
+    logfiles_free(f, n);
+    return r;
+}
+
+static int tail_open_file(logtail_t *t, const char *path, off_t at)
+{
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || gz_is(path)) {
+        close(fd);
+        return -1;
+    }
+    if (at > st.st_size)
+        at = 0;
+    lseek(fd, at, SEEK_SET);
+    t->fd = fd;
+    t->dev = st.st_dev;
+    t->ino = st.st_ino;
+    t->pos = at;
+    free(t->cur);
+    t->cur = xstrdup(path);
+    t->r.off = t->r.line_off = (uint64_t)at;
+    t->r.line.len = 0;
+    t->r.p->year_ref = st.st_mtime;
+    return 0;
+}
+
+/* to the end of the open file; 1 if anything came */
+static int tail_drain(logtail_t *t)
+{
+    char buf[65536];
+    ssize_t n;
+    int got = 0;
+    while (!t->r.stop && (n = read(t->fd, buf, sizeof buf)) > 0) {
+        feed(&t->r, buf, (size_t)n);
+        t->pos += n;
+        got = 1;
+    }
+    return got;
+}
+
+/* the open file is done with: its last line, even without a newline, then the record */
+static void tail_finish(logtail_t *t)
+{
+    if (t->r.line.len)
+        on_line(&t->r, t->r.line.s, t->r.line.len);
+    t->r.line.len = 0;
+    emit(&t->r);
+    close(t->fd);
+    t->fd = -1;
+}
+
+logtail_t *logtail_open(const char *source, const logquery_t *q, logrec_fn fn, void *ctx, logfmt_t *fmt_out,
+                        long *passed, char **err)
+{
+    logtail_t *t = xcalloc(1, sizeof *t);
+    logfile_t *files = NULL;
+    int n = 0;
+
+    t->fd = t->ifd = -1;
+    t->q = *q;
+    t->q.until = 0; /* following has no end */
+    t->fn = fn;
+    t->ctx = ctx;
+    if (!strncmp(source, "journal:", 8)) {
+        t->journal = 1;
+        if (fmt_out)
+            *fmt_out = LF_AUTO;
+        if (journal_open(&t->s, &t->j, source + 8, &t->q, err) < 0) {
+            free(t);
+            return NULL;
+        }
+        if (q->grep && regcomp(&t->re, q->grep, REG_EXTENDED | REG_NOSUB) == 0)
+            t->has_re = 1;
+        while (t->s.next(t->j) > 0)
+            if (journal_entry(&t->s, t->j, &t->q, t->has_re ? &t->re : NULL, &t->seq, fn, ctx, &t->passed) == 1)
+                break;
+        if (passed)
+            *passed = t->passed;
+        return t;
+    }
+
+    if (setup(source, q->format, q->tz, &files, &n, &t->p, fmt_out, err) < 0) {
+        free(t);
+        return NULL;
+    }
+    t->path = xstrdup(source);
+    t->glob = strpbrk(source, "*?[") != NULL;
+    reader_init(&t->r, &t->p, &t->q);
+    t->r.fn = fn;
+    t->r.ctx = ctx;
+    if (q->grep) {
+        if (regcomp(&t->r.grep, q->grep, REG_EXTENDED | REG_NOSUB) != 0) {
+            *err = xasprintf("--grep %s: not an extended regular expression", q->grep);
+            logfiles_free(files, n);
+            logtail_close(t);
+            return NULL;
+        }
+        t->r.has_grep = 1;
+    }
+    /* what is there: the rotated files whole, the newest one kept open at its end */
+    for (int i = 0; i < n && !t->r.stop; i++) {
+        char *e = NULL;
+        int last = i == n - 1;
+        if (q->since && !last && files[i + 1].first_ms && files[i + 1].first_ms <= q->since)
+            continue;
+        t->r.file = i;
+        if (last && !files[i].gz && tail_open_file(t, files[i].path, 0) == 0) {
+            tail_drain(t);
+            continue; /* a record at the end stays open: the next lines may belong to it */
+        }
+        if (read_file_into(&t->r, &files[i], &e) < 0) {
+            *err = e;
+            logfiles_free(files, n);
+            logtail_close(t);
+            return NULL;
+        }
+        emit(&t->r);
+    }
+    t->live = n ? n - 1 : 0;
+    t->r.file = t->live;
+    logfiles_free(files, n);
+    {
+        /* woken by inotify on the directory; a tick reads anyway */
+        char *dir = xstrdup(source), *slash = strrchr(dir, '/');
+        if (slash)
+            *slash = slash == dir ? (slash[1] = 0, '/') : 0;
+        t->ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (t->ifd >= 0 && inotify_add_watch(t->ifd, slash ? dir : ".",
+                                             IN_MODIFY | IN_CREATE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE |
+                                                 IN_CLOSE_WRITE) < 0) {
+            close(t->ifd);
+            t->ifd = -1;
+        }
+        free(dir);
+    }
+    if (passed)
+        *passed = t->r.passed;
+    return t;
+}
+
+int logtail_fd(const logtail_t *t)
+{
+    return t->ifd;
+}
+
+long logtail_read(logtail_t *t, char **err)
+{
+    long before;
+    int got = 0;
+    if (t->journal) {
+        before = t->passed;
+        while (t->s.next(t->j) > 0)
+            if (journal_entry(&t->s, t->j, &t->q, t->has_re ? &t->re : NULL, &t->seq, t->fn, t->ctx, &t->passed) == 1)
+                break;
+        return t->passed - before;
+    }
+    before = t->r.passed;
+    if (t->ifd >= 0) {
+        char ev[4096];
+        while (read(t->ifd, ev, sizeof ev) > 0)
+            ; /* only a wake-up */
+    }
+    if (t->fd >= 0) {
+        struct stat st, now;
+        char *target;
+        if (fstat(t->fd, &st) == 0 && st.st_size < t->pos) {
+            /* copytruncate: cut while open; what is in it now is new */
+            if (t->r.line.len)
+                on_line(&t->r, t->r.line.s, t->r.line.len);
+            t->r.line.len = 0;
+            emit(&t->r);
+            lseek(t->fd, 0, SEEK_SET);
+            t->pos = 0;
+            t->r.off = t->r.line_off = 0;
+        }
+        got |= tail_drain(t);
+        target = tail_target(t);
+        if (!target || stat(target, &now) < 0 || now.st_ino != t->ino || now.st_dev != t->dev ||
+            strcmp(target, t->cur)) {
+            /* renamed away (or a newer file for a pattern): the old one to its end, then the new one */
+            got |= tail_drain(t);
+            tail_finish(t);
+        }
+        free(target);
+    }
+    if (t->fd < 0) {
+        char *target = tail_target(t);
+        if (target && tail_open_file(t, target, 0) == 0)
+            got |= tail_drain(t);
+        free(target);
+    }
+    t->idle = got ? 0 : t->idle + 1;
+    if (t->idle == 2) /* quiet for a while: the record at the end is whole */
+        emit(&t->r);
+    return t->r.passed - before;
+}
+
+void logtail_close(logtail_t *t)
+{
+    if (!t)
+        return;
+    if (t->journal) {
+        if (t->has_re)
+            regfree(&t->re);
+        t->s.close(t->j);
+        dlclose(t->s.lib);
+    } else {
+        if (t->fd >= 0)
+            close(t->fd);
+        reader_free(&t->r);
+        logparser_free(&t->p);
+    }
+    if (t->ifd >= 0)
+        close(t->ifd);
+    free(t->path);
+    free(t->cur);
+    free(t);
 }

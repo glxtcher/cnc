@@ -58,4 +58,18 @@ long log_scan(const char *source, const logquery_t *q, logrec_fn fn, void *ctx, 
 int log_files(const char *source, const char *format, const char *tz, logfile_t **out, logfmt_t *fmt_out,
               char **err);
 
+/* following: the source read as log_scan reads it (until is ignored), then
+ * kept open at its end. logtail_read passes on what was written since: the
+ * live file through rotation (renamed away: the rest of it, then the new one
+ * from its start) and copytruncate (shorter than read: from its start again);
+ * for a pattern, the newest file; for the journal, the entries since. A record
+ * at the end is held until its file has been quiet for two reads, since the
+ * lines after it may belong to it. */
+typedef struct logtail logtail_t;
+logtail_t *logtail_open(const char *source, const logquery_t *q, logrec_fn fn, void *ctx, logfmt_t *fmt_out,
+                        long *passed, char **err);
+int logtail_fd(const logtail_t *t); /* to wait on for a change (inotify), or -1 */
+long logtail_read(logtail_t *t, char **err); /* records passed on */
+void logtail_close(logtail_t *t);
+
 #endif
