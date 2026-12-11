@@ -266,6 +266,22 @@ vm.swappiness = 10" cat "$sim/app.1/etc/sysctl.d/90-cnc.conf"
     contains "versions" "/etc/nginx/nginx.conf                    2.0.0" l versions app[1]
     contains "versions -v" "/etc/nginx/nginx.conf                    1.0.0" l versions app[1] -v
     contains "first version of a host file" "/etc/sysctl.d/90-cnc.conf                1.0.0" l versions app[1]
+    expect "no drift" "no drift: every file cnc wrote is as it wrote it" l drift app[1]
+    echo '# by hand' >> "$sim/app.1/etc/sysctl.d/90-cnc.conf"
+    contains "drift" "/etc/sysctl.d/90-cnc.conf                1.0.0  changed on the node" l drift app[1]
+    fails "drift exits non-zero" l drift app[1]
+    contains "drift -v" "+# by hand" l drift app[1] -v
+    contains "revert dry run" "dry run" l drift revert app[1] /etc/sysctl.d/90-cnc.conf
+    contains "revert dry run keeps the file" "# by hand" cat "$sim/app.1/etc/sysctl.d/90-cnc.conf"
+    contains "revert" "reverted /etc/sysctl.d/90-cnc.conf to 1.0.0" l drift revert app[1] /etc/sysctl.d/90-cnc.conf -i
+    expect "reverted file" "# written by cnc; change it with cnc
+vm.swappiness = 10" cat "$sim/app.1/etc/sysctl.d/90-cnc.conf"
+    contains "revert reloads" "restart systemd-sysctl" cat "$sim/app.1/.cnc-actions"
+    echo '# by hand' >> "$sim/app.1/etc/sysctl.d/90-cnc.conf"
+    contains "adopt" "adopted /etc/sysctl.d/90-cnc.conf as 1.0.1" l drift adopt app[1] /etc/sysctl.d/90-cnc.conf -i
+    expect "no drift after adopt" "no drift: every file cnc wrote is as it wrote it" l drift app[1]
+    contains "drift in the log" "app[1] adopted: /etc/sysctl.d/90-cnc.conf as 1.0.1" l log app[1]
+    contains "nothing to revert" "nothing to revert" l drift revert app[1] /etc/sysctl.d/90-cnc.conf -i
     contains "versions in the log" "versions: /etc/nginx/nginx.conf 2.0.0" l log app[1]
     contains "diff between versions" "-worker_processes 4;" l diff app[1] /etc/nginx/nginx.conf 1.0.0
     contains "diff labels" "+++ /etc/nginx/nginx.conf 2.0.0" l diff app[1] /etc/nginx/nginx.conf 1.0.0 2.0.0
@@ -574,6 +590,15 @@ EOF
     expect "versions through the agent" "farm.db[0] db-1
   /etc/nginx/nginx.conf                    1.0.1
   /etc/sysctl.d/90-cnc.conf                1.0.0" sh -c "\"$CNC\" -c farm versions db | cut -c1-49 | sed 's/ *$//'"
+    echo '# tuned on the node' >> "$node/etc/nginx/nginx.conf"
+    contains "drift through the agent" "/etc/nginx/nginx.conf                    1.0.1  changed on the node" f drift db
+    : > "$CNC_HOME/systemctl.log"
+    contains "revert through the agent" "reverted /etc/nginx/nginx.conf to 1.0.1" f drift revert db[0] /etc/nginx/nginx.conf -i
+    case $(cat "$node/etc/nginx/nginx.conf") in *"tuned on the node"*) bad "revert through the agent left the edit" ;; *) ok ;; esac
+    contains "revert reloads on the node" "reload nginx" cat "$CNC_HOME/systemctl.log"
+    echo '# tuned on the node' >> "$node/etc/nginx/nginx.conf"
+    contains "adopt through the agent" "as 1.0.2" f drift adopt db[0] /etc/nginx/nginx.conf -i
+    expect "no drift through the agent" "no drift: every file cnc wrote is as it wrote it" f drift db
     contains "drift kept" "# changed meanwhile" cat "$node/etc/nginx/nginx.conf"
 
     # packages, services and the firewall through the agent
@@ -673,6 +698,7 @@ show stat" cat "$CNC_HOME/haproxy.log"
     wait $server 2>/dev/null
     server=
     contains "server down" "cnc serve is not running" f plan db
+    contains "drift with the server down" "cannot check: cnc serve is not running" f drift db
     contains "online unknown" "(online is ?" f agents
     [ -f "$CNC_HOME/farm/agents/db.0.pub" ] || bad "db[0] has a key before replace"
     contains "replace an enrolled node" "cncd enroll " env CNC_TOKEN_TTL=60 "$CNC" -c farm replace db[0] --with db-9 -i

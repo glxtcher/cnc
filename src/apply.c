@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -432,9 +433,9 @@ fail:
 
 /* what to fetch for a layer: the app's config files and the ones it includes,
  * never a whole directory tree (keys and certificates stay on the node) */
-static const char *fetch_globs(const char *layer)
-{
-    static const struct { const char *layer, *globs; } t[] = {
+static const struct {
+    const char *layer, *globs;
+} fetch_table[] = {
         {"nginx", "/etc/nginx/*.conf /etc/nginx/mime.types /etc/nginx/conf.d/* /etc/nginx/sites-enabled/* "
                   "/etc/nginx/modules-enabled/* /etc/nginx/snippets/*"},
         {"varnish", "/etc/varnish/*.vcl"},
@@ -454,10 +455,42 @@ static const char *fetch_globs(const char *layer)
         {"sysctl", "/etc/sysctl.d/90-cnc.conf"},
         {"fw", "/etc/nftables.d/cnc.nft"},
         {NULL, NULL},
-    };
-    for (int i = 0; t[i].layer; i++)
-        if (!strcmp(t[i].layer, layer))
-            return t[i].globs;
+};
+
+static const char *fetch_globs(const char *layer)
+{
+    for (int i = 0; fetch_table[i].layer; i++)
+        if (!strcmp(fetch_table[i].layer, layer))
+            return fetch_table[i].globs;
+    return NULL;
+}
+
+/* what makes a config file take effect: the action for the layer it belongs to */
+static char *file_action(const char *path)
+{
+    for (int i = 0; fetch_table[i].layer; i++) {
+        strv_t g = strv_split(fetch_table[i].globs, ' ');
+        int hit = 0;
+        for (int k = 0; k < g.n && !hit; k++)
+            hit = fnmatch(g.v[k], path, 0) == 0;
+        strv_free(&g);
+        if (!hit)
+            continue;
+        {
+            const char *l = fetch_table[i].layer;
+            if (in_list(apps, l))
+                return xasprintf("reload %s", l);
+            if (!strcmp(l, "front"))
+                return xstrdup("reload haproxy");
+            if (!strcmp(l, "net"))
+                return xstrdup("reload systemd-networkd");
+            if (!strcmp(l, "sysctl"))
+                return xstrdup("restart systemd-sysctl");
+            if (!strcmp(l, "fw"))
+                return xasprintf("nft %s", path);
+            return NULL;
+        }
+    }
     return NULL;
 }
 
@@ -519,13 +552,15 @@ typedef struct {
 } remote_t;
 
 static int remote_fetch(const char *store_dir, const node_t *nd, const strv_t *layers, const char *root,
-                        remote_t *rm)
+                        remote_t *rm, const strv_t *exact)
 {
     tlv_t t = {0};
     msg_t reply;
     int rc;
 
-    for (int i = 0; i < layers->n; i++) {
+    for (int i = 0; exact && i < exact->n; i++)
+        tlv_add_str(&t, 1, exact->v[i]);
+    for (int i = 0; layers && i < layers->n; i++) {
         const char *g = fetch_globs(layers->v[i]);
         strv_t parts;
         if (!g)
@@ -1436,7 +1471,7 @@ static int apply_one(cluster_t *c, const node_t *nd, const apply_opts_t *o, appl
         root = xasprintf("%s/stage/%s.%d", o->store_dir, nd->group, nd->index);
         rmtree(root);
         if (mkdirs(root, &err) == 0 && (mkdir(root, 0700) == 0 || errno == EEXIST) &&
-            remote_fetch(o->store_dir, nd, &layers, root, &rm) == 0) {
+            remote_fetch(o->store_dir, nd, &layers, root, &rm, NULL) == 0) {
             rm.reached = 1;
             rm.actions_file = xasprintf("%s.actions", root);
             unlink(rm.actions_file);
@@ -1865,4 +1900,193 @@ int node_pending(cluster_t *c, const node_t *nd, const char *store_dir, int *app
     kvlist_free(&want);
     kvlist_free(&have);
     return n;
+}
+
+/* ---- drift: config files changed on a node outside cnc ---- */
+
+void drift_free(drift_t *d, int n)
+{
+    for (int i = 0; i < n; i++) {
+        free(d[i].path);
+        free(d[i].version);
+        free(d[i].sha);
+        free(d[i].now);
+    }
+    free(d);
+}
+
+/* the files' contents on the node: a simulated root, or fetched into a staging root */
+static char *node_files(const char *store_dir, const node_t *nd, const strv_t *paths, int *staged, char **err)
+{
+    uint8_t k[32];
+    char *root;
+    remote_t rm = {0};
+    *staged = agent_key(store_dir, nd->group, nd->index, k) == 0;
+    if (!*staged)
+        return sim_root(store_dir, nd);
+    root = xasprintf("%s/stage/%s.%d.drift", store_dir, nd->group, nd->index);
+    rmtree(root);
+    if (mkdirs(root, err) < 0) {
+        free(root);
+        return NULL;
+    }
+    if (remote_fetch(store_dir, nd, NULL, root, &rm, paths) < 0) {
+        *err = rm.err ? xstrdup(rm.err) : xstrdup("the agent is out of reach");
+        remote_free(&rm);
+        rmtree(root);
+        free(root);
+        return NULL;
+    }
+    remote_free(&rm);
+    return root;
+}
+
+int drift_check(const char *store_dir, const node_t *nd, drift_t **out, char **err)
+{
+    fver_t *v;
+    int nv = versions_load(store_dir, nd, &v), n = 0, staged;
+    strv_t paths = {0};
+    char *root;
+    *out = NULL;
+    /* each file's newest version */
+    for (int k = nv - 1; k >= 0; k--)
+        if (strv_find(&paths, v[k].path) < 0)
+            strv_push(&paths, xstrdup(v[k].path));
+    if (!paths.n) {
+        versions_free(v, nv);
+        return 0;
+    }
+    root = node_files(store_dir, nd, &paths, &staged, err);
+    if (!root) {
+        strv_free(&paths);
+        versions_free(v, nv);
+        return -1;
+    }
+    for (int i = 0; i < paths.n; i++) {
+        fver_t *last = NULL;
+        char *full, hex[65];
+        drift_t d;
+        for (int k = nv - 1; k >= 0 && !last; k--)
+            if (!strcmp(v[k].path, paths.v[i]))
+                last = &v[k];
+        if (!strcmp(last->sha, "-"))
+            continue; /* cnc removed it */
+        memset(&d, 0, sizeof d);
+        full = xasprintf("%s%s", root, paths.v[i]);
+        d.now = read_file(full, &d.now_len);
+        free(full);
+        if (!d.now)
+            d.state = "missing";
+        else {
+            sha256_hex(d.now, d.now_len, hex);
+            d.state = strcmp(hex, last->sha) ? "changed" : "ok";
+        }
+        d.path = xstrdup(last->path);
+        d.version = xstrdup(last->version);
+        d.sha = xstrdup(last->sha);
+        *out = xrealloc(*out, sizeof(drift_t) * (size_t)(n + 1));
+        (*out)[n++] = d;
+    }
+    if (staged)
+        rmtree(root);
+    free(root);
+    strv_free(&paths);
+    versions_free(v, nv);
+    return n;
+}
+
+int drift_fix(const char *store_dir, const node_t *nd, const char *path, int revert, int record, char **detail)
+{
+    drift_t *d;
+    int n = drift_check(store_dir, nd, &d, detail), at = -1, staged, rc = -1;
+    strv_t one = {0};
+    char *root = NULL;
+    if (n < 0)
+        return -1;
+    for (int i = 0; i < n; i++)
+        if (!strcmp(d[i].path, path))
+            at = i;
+    if (at < 0 || !strcmp(d[at].state, "ok")) {
+        *detail = at < 0 ? xasprintf("cnc has no version of %s on this node", path)
+                         : xasprintf("%s is as cnc wrote it (%s): nothing to do", path, d[at].version);
+        drift_free(d, n);
+        return -1;
+    }
+    strv_push(&one, xstrdup(path));
+    root = node_files(store_dir, nd, &one, &staged, detail);
+    if (!root)
+        goto out;
+    if (!revert) {
+        /* the node's content becomes the next version */
+        fchg_t ch = {0};
+        sb_t vd = {0};
+        if (!d[at].now) {
+            *detail = xasprintf("%s is gone from the node; revert writes it back", path);
+            goto out;
+        }
+        fchg_add(&ch, path, 0);
+        versions_record(store_dir, nd, root, &ch, record, &vd);
+        *detail = xasprintf("%s as %s", path, vd.len ? strrchr(vd.s, ' ') + 1 : "?");
+        sb_free(&vd);
+        strv_free(&ch.path);
+        free(ch.cls);
+        rc = 0;
+    } else {
+        /* the last version goes back, and what makes it take effect runs */
+        char *bp = blob_path(store_dir, d[at].sha), *full = xasprintf("%s%s", root, path), *data, *act;
+        size_t len;
+        data = read_file(bp, &len);
+        act = file_action(path);
+        free(bp);
+        if (!data) {
+            *detail = xasprintf("the content of %s %s is not in the store", path, d[at].version);
+            free(full);
+            free(act);
+            goto out;
+        }
+        *strrchr(full, '/') = 0;
+        if (mkdirs(full, detail) == 0)
+            full[strlen(full)] = '/';
+        if (*detail || write_file_atomic(full, data, len, 0644) < 0) {
+            if (!*detail)
+                *detail = xasprintf("cannot write %s: %s", full, strerror(errno));
+        } else if (staged) {
+            remote_t rm = {0};
+            if (d[at].now) {
+                /* what the node has now, so a change in between is refused */
+                char hex[65];
+                sha256_hex(d[at].now, d[at].now_len, hex);
+                strv_push(&rm.paths, xstrdup(path));
+                strv_push(&rm.hashes, xstrdup(hex));
+            }
+            if (act)
+                strv_push(&rm.actions, xstrdup(act));
+            if (remote_push(store_dir, nd, root, 0, &rm) == 0) {
+                *detail = xasprintf("%s to %s", path, d[at].version);
+                rc = 0;
+            } else {
+                *detail = xstrdup(rm.err ? rm.err : "the agent did not take it");
+            }
+            remote_free(&rm);
+        } else {
+            if (act) {
+                strv_t a = {0};
+                strv_push(&a, xstrdup(act));
+                sim_actions(root, &a);
+                strv_free(&a);
+            }
+            *detail = xasprintf("%s to %s", path, d[at].version);
+            rc = 0;
+        }
+        free(full);
+        free(data);
+        free(act);
+    }
+out:
+    if (root && staged)
+        rmtree(root);
+    free(root);
+    strv_free(&one);
+    drift_free(d, n);
+    return rc;
 }

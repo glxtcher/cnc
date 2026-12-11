@@ -48,6 +48,9 @@ static const char *usage_text =
     "  versions [NODES] [-v]              the version of each config file cnc wrote (-v: all of\n"
     "                                     them): MAJOR removed or restart, MINOR added, PATCH value\n"
     "  diff NODE FILE V1 [V2]             what changed in a config file between two versions\n"
+    "  drift [NODES] [-v]                 config files changed on the node outside cnc (-v: the diff)\n"
+    "  drift adopt|revert NODE FILE       keep the node's file as the next version, or put\n"
+    "                                     cnc's last version back and reload\n"
     "  log [ADDR]                         the change log, newest first, one line per change:\n"
     "                                     [time] [user] #record kind: change  # message\n"
     "  show ID                            one record as stored\n"
@@ -1933,8 +1936,13 @@ static int cmd_replace(const opts_t *o, const char *cluster)
                 die("cannot remove %s: %s", p, strerror(errno));
             free(p);
         }
-        /* nothing is applied to the new host yet: the next apply writes the full config */
+        /* nothing is applied to the new host yet: the next apply writes the full config,
+         * and its files start their versions over */
         p = xasprintf("%s/nodes/%s.%d.applied", s.dir, nd->group, nd->index);
+        if (unlink(p) < 0 && errno != ENOENT)
+            die("cannot remove %s: %s", p, strerror(errno));
+        free(p);
+        p = xasprintf("%s/nodes/%s.%d.versions", s.dir, nd->group, nd->index);
         if (unlink(p) < 0 && errno != ENOENT)
             die("cannot remove %s: %s", p, strerror(errno));
         free(p);
@@ -2416,6 +2424,144 @@ static int cmd_diff(const opts_t *o, const char *cluster)
     return rc;
 }
 
+/* ---- drift ---- */
+
+/* diff -u between a stored version and the node's content now */
+static void print_drift_diff(const char *store, const drift_t *d)
+{
+    char *bp = blob_path(store, d->sha), tmp[] = "/tmp/cnc-drift-XXXXXX", *cmd, *line = NULL;
+    int fd = mkstemp(tmp);
+    size_t cap = 0;
+    FILE *p;
+    if (fd < 0) {
+        free(bp);
+        return;
+    }
+    if (d->now && write(fd, d->now, d->now_len) < 0) {
+        /* shown as empty */
+    }
+    close(fd);
+    cmd = xasprintf("diff -u --label '%s %s' --label '%s on the node' '%s' '%s'", d->path, d->version, d->path, bp,
+                    d->now ? tmp : "/dev/null");
+    fflush(stdout);
+    p = popen(cmd, "r");
+    while (p && getline(&line, &cap, p) > 0) {
+        int c = !strncmp(line, "+++", 3) || !strncmp(line, "---", 3) ? C_BOLD
+                : line[0] == '+'                                     ? C_NEW
+                : line[0] == '-'                                     ? C_OLD
+                : !strncmp(line, "@@", 2)                            ? C_USER
+                                                                     : -1;
+        line[strcspn(line, "\n")] = 0;
+        printf("    %s%s%s\n", col(c), line, c >= 0 ? col(C_RESET) : "");
+    }
+    if (p)
+        pclose(p);
+    unlink(tmp);
+    free(line);
+    free(cmd);
+    free(bp);
+}
+
+static int cmd_drift(const opts_t *o, const char *cluster)
+{
+    store_t s;
+    int rc = 0;
+    const char *sub = o->args.n >= 2 ? o->args.v[1] : "";
+
+    if (!strcmp(sub, "adopt") || !strcmp(sub, "revert")) {
+        int revert = !strcmp(sub, "revert");
+        node_t *nd;
+        drift_t *d;
+        int n, at = -1;
+        char *err = NULL, *detail = NULL;
+        if (o->args.n < 4)
+            die("usage: cnc drift %s NODE FILE [-i]", sub);
+        store_open(&s, cluster, o->write);
+        nd = one_node(&s, o->args.v[2]);
+        n = drift_check(s.dir, nd, &d, &err);
+        if (n < 0)
+            die("%s[%d]: %s", nd->group, nd->index, err);
+        for (int i = 0; i < n; i++)
+            if (!strcmp(d[i].path, o->args.v[3]))
+                at = i;
+        if (at < 0)
+            die("cnc wrote no %s on %s[%d] (cnc versions %s[%d])", o->args.v[3], nd->group, nd->index, nd->group,
+                nd->index);
+        if (!strcmp(d[at].state, "ok")) {
+            printf("%s on %s[%d] is as cnc wrote it (%s): nothing to %s\n", d[at].path, nd->group, nd->index,
+                   d[at].version, sub);
+            drift_free(d, n);
+            store_close(&s);
+            return 0;
+        }
+        print_drift_diff(s.dir, &d[at]);
+        if (!o->write) {
+            printf("\n%s: %s\ndry run: add -i to do it\n", sub,
+                   revert ? "cnc's last version goes back to the node, and what makes it take effect runs"
+                          : "the node's content becomes the next version (cnc keeps it from now on)");
+        } else if (drift_fix(s.dir, nd, d[at].path, revert, s.j.n, &detail) < 0) {
+            fprintf(stderr, "%s: %s\n", prog_name, detail);
+            rc = 1;
+        } else {
+            char *name = xasprintf("%s[%d]", nd->group, nd->index);
+            op_t op = op_make("res", 3, name, revert ? "reverted" : "adopted", detail);
+            char *msg = xasprintf("drift %s %s %s", sub, name, d[at].path);
+            int id = journal_append(s.journal_path, &s.j, author(), "drift", o->msg ? o->msg : msg, &op, 1, &err);
+            if (id < 0)
+                die("%s", err);
+            printf("\n%s %s\nwrote %s#%d%s\n", revert ? "reverted" : "adopted", detail, col(C_ID), id, col(C_RESET));
+            op_free(&op);
+            free(msg);
+            free(name);
+        }
+        free(detail);
+        drift_free(d, n);
+        store_close(&s);
+        return rc;
+    }
+
+    {
+        int *idx = NULL, n, any = 0;
+        opts_t o2 = *o;
+        store_open(&s, cluster, 0);
+        n = pick_nodes(&s, &o2, &idx);
+        for (int i = 0; i < n; i++) {
+            node_t *nd = &s.c.nodes[idx[i]];
+            drift_t *d;
+            char *err = NULL;
+            int nd_n = drift_check(s.dir, nd, &d, &err), shown = 0;
+            if (nd_n < 0) {
+                printf("%s%s.%s[%d]%s %s: %scannot check: %s%s\n", col(C_ADDR), s.c.name, nd->group, nd->index,
+                       col(C_RESET), nd->host, col(C_FAIL), err, col(C_RESET));
+                free(err);
+                rc = 1;
+                continue;
+            }
+            for (int k = 0; k < nd_n; k++) {
+                if (!strcmp(d[k].state, "ok"))
+                    continue;
+                if (!shown++)
+                    printf("%s%s.%s[%d]%s %s\n", col(C_ADDR), s.c.name, nd->group, nd->index, col(C_RESET), nd->host);
+                printf("  %-40s %s  %s%s on the node%s\n", d[k].path, d[k].version, col(C_WARN),
+                       !strcmp(d[k].state, "missing") ? "missing" : "changed", col(C_RESET));
+                if (o->verbose)
+                    print_drift_diff(s.dir, &d[k]);
+                any = 1;
+            }
+            drift_free(d, nd_n);
+        }
+        if (!any && !rc)
+            printf("no drift: every file cnc wrote is as it wrote it\n");
+        else if (any) {
+            printf("\ncnc drift adopt NODE FILE -i keeps the node's file; cnc drift revert NODE FILE -i puts cnc's back\n");
+            rc = 1;
+        }
+        free(idx);
+        store_close(&s);
+        return rc;
+    }
+}
+
 static int cmd_agents(const opts_t *o, const char *cluster)
 {
     store_t s;
@@ -2618,14 +2764,14 @@ static const char *bash_completion =
     "            -*) ;; *) cmd=${COMP_WORDS[i]}; break ;; esac\n"
     "    done\n"
     "    if [[ -z $cmd ]]; then\n"
-    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind versions diff log logs show undo fsck complete enroll revoke agents serve' -- \"$cur\"))\n"
+    "        COMPREPLY=($(compgen -W 'init use group node set rm batch get list plan apply status maint ready replace bind versions diff drift log logs show undo fsck complete enroll revoke agents serve' -- \"$cur\"))\n"
     "        return\n"
     "    fi\n"
     "    case $cur in -*)\n"
     "        COMPREPLY=($(compgen -W '-i -m -c -v --all --origin --paths --force --role --roles --domain --listen --timeout --rolling --canary --pause --no-drain --with --color=always --color=never --failed --since --follow' -- \"$cur\"))\n"
     "        return ;; esac\n"
     "    case $cmd in\n"
-    "        set|rm|get|list|log|plan|apply|status|maint|ready|replace|bind|versions|diff|revoke|agents)\n"
+    "        set|rm|get|list|log|plan|apply|status|maint|ready|replace|bind|versions|diff|drift|revoke|agents)\n"
     "            local IFS=$'\\n'\n"
     "            COMPREPLY=($(timeout 0.2 cnc complete \"$cur\" 2>/dev/null))\n"
     "            [[ ${#COMPREPLY[@]} -eq 1 && ${COMPREPLY[0]} == *[.[] ]] && compopt -o nospace ;;\n"
@@ -2726,6 +2872,8 @@ int main(int argc, char **argv)
             rc = cmd_versions(&o, cluster);
         else if (!strcmp(cmd, "diff"))
             rc = cmd_diff(&o, cluster);
+        else if (!strcmp(cmd, "drift"))
+            rc = cmd_drift(&o, cluster);
         else if (!strcmp(cmd, "logs"))
             rc = cmd_logs(&o, cluster);
         else if (!strcmp(cmd, "enroll"))
